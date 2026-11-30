@@ -21,12 +21,18 @@ use std::{collections::HashMap, fmt, future::Future, sync::Arc, time::Duration};
 use tracing::{debug, trace};
 
 const INTERNAL_RPC_QUEUE_MESSAGES: usize = 256;
+/// Replies the peer asked for (CancelOk, FlowOk, Channel.CloseOk) waiting to
+/// be written. They wait while writes cannot proceed, so the count is bounded
+/// and the 257th ends the connection instead of pausing the reader, which
+/// would never read Connection.Unblocked.
+const PEER_REPLIES: usize = 256;
 // There is no lapin close/handshake deadline setting. Heartbeats may be zero.
 // A rejected frame gets a finite best-effort write, never an unbounded RPC.
 const REJECTION_CLOSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct InternalRPC<RK: RuntimeKit + Clone + Send + 'static> {
     rpc: Receiver<Option<QueuedCommand>>,
+    heartbeat_pending: Arc<std::sync::atomic::AtomicBool>,
     handle: InternalRPCHandle,
     channels_status: HashMap<ChannelId, KillSwitch>,
     frames: Frames,
@@ -43,6 +49,9 @@ pub(crate) struct InternalRPCHandle {
     pub(crate) task_scope: crate::task_scope::TaskScope,
     pub(crate) explicit_close: Arc<std::sync::atomic::AtomicBool>,
     overflow: Arc<std::sync::atomic::AtomicBool>,
+    peer_replies: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    heartbeat_skips: Arc<std::sync::atomic::AtomicUsize>,
     connection_status: crate::ConnectionStatus,
     #[cfg(test)]
     close_command_gap: Arc<std::sync::Mutex<Option<tests::CloseCommandGap>>>,
@@ -310,6 +319,38 @@ impl InternalRPCHandle {
         self.send(InternalCommand::Spawn(InternalFuture(Box::pin(f))));
     }
 
+    /// Spawns a reply the peer asked for. It counts from here until its
+    /// frame is written, rejected or disposed; the 257th outstanding reply
+    /// ends the connection.
+    pub(crate) fn spawn_peer_reply(&self, f: impl Future<Output = Result<()>> + Send + 'static) {
+        use std::sync::atomic::Ordering;
+        let previous = self.peer_replies.fetch_add(1, Ordering::AcqRel);
+        if previous >= PEER_REPLIES {
+            self.peer_replies.fetch_sub(1, Ordering::AcqRel);
+            self.set_connection_error(
+                crate::ResourceLimit::InternalRpcQueueMessages
+                    .exceeded(PEER_REPLIES, Some(previous as u64 + 1)),
+            );
+            return;
+        }
+        let counted = PeerReply(self.peer_replies.clone());
+        self.spawn(async move {
+            let _counted = counted;
+            f.await
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_replies(&self) -> usize {
+        self.peer_replies.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn heartbeats_skipped(&self) -> usize {
+        self.heartbeat_skips
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn spawn_infallible(&self, f: impl Future<Output = ()> + Send + 'static) {
         self.spawn(async move {
             f.await;
@@ -367,6 +408,23 @@ impl InternalRPCHandle {
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         self.waker.wake();
+    }
+}
+
+/// One outstanding peer-requested reply; dropped with its task.
+struct PeerReply(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for PeerReply {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The unwritten heartbeat; cleared when its frame is written or rejected,
+/// or its task is dropped.
+struct HeartbeatPending(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for HeartbeatPending {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -483,6 +541,9 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
             task_scope: Default::default(),
             explicit_close: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             overflow: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            peer_replies: Default::default(),
+            #[cfg(test)]
+            heartbeat_skips: Default::default(),
             #[cfg(test)]
             close_command_gap: Default::default(),
             #[cfg(test)]
@@ -490,6 +551,7 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
         };
         Self {
             rpc,
+            heartbeat_pending: Default::default(),
             handle,
             channels_status: Default::default(),
             frames,
@@ -749,7 +811,21 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                     })
                 }
                 SendHeartbeat => {
+                    // One heartbeat at a time: while writes are blocked a
+                    // second one adds nothing the first will not prove.
+                    if self
+                        .heartbeat_pending
+                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        debug!("previous heartbeat still unwritten");
+                        #[cfg(test)]
+                        self.handle
+                            .heartbeat_skips
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        continue;
+                    }
                     debug!("send heartbeat");
+                    let pending = HeartbeatPending(self.heartbeat_pending.clone());
                     let (promise, resolver) = Promise::new("Heartbeat");
                     channels.channel0().send_frame(
                         AMQPFrame::Heartbeat,
@@ -757,7 +833,10 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                         None,
                         Some(resolver),
                     );
-                    self.register_internal_future(promise);
+                    self.register_internal_future(async move {
+                        let _pending = pending;
+                        promise.await
+                    });
                 }
                 SetChannelStatus(channel_id, killswitch) => {
                     self.channels_status.insert(channel_id, killswitch);

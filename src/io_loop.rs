@@ -28,8 +28,6 @@ use std::{
 };
 use tracing::{Level, debug, error, trace};
 
-const FRAMES_STORAGE: usize = 32;
-
 #[derive(Debug, PartialEq)]
 enum Status {
     Initial,
@@ -55,7 +53,6 @@ pub(crate) struct IoLoop<
     backoff: ExponentialBuilder,
     global_backoff: ExponentialBackoff,
     status: Status,
-    frame_size: FrameSize,
     receive_buffer: Buffer,
     send_buffer: Buffer,
     serialized_frames: VecDeque<(FrameSize, FrameSending)>,
@@ -93,16 +90,16 @@ impl<
         backoff: ExponentialBuilder,
         force_stop: KillSwitch,
     ) -> Self {
-        let frame_size = std::cmp::max(
-            protocol::constants::FRAME_MIN_SIZE,
-            configuration.frame_max(),
-        );
+        // Both buffers start at the protocol's minimum frame size and grow
+        // only to an actual frame: the frame ceiling bounds them, it never
+        // sizes them.
+        let initial = protocol::constants::FRAME_MIN_SIZE as usize;
         let global_backoff = backoff.build();
         if let Some(budget) = &configuration.budget {
             budget.bind(socket_state.handle());
         }
 
-        Self {
+        let io_loop = Self {
             connection_status,
             configuration,
             channels,
@@ -116,9 +113,8 @@ impl<
             backoff,
             global_backoff,
             status: Status::Initial,
-            frame_size,
-            receive_buffer: Buffer::with_capacity(FRAMES_STORAGE * frame_size as usize),
-            send_buffer: Buffer::with_capacity(FRAMES_STORAGE * frame_size as usize),
+            receive_buffer: Buffer::with_capacity(initial),
+            send_buffer: Buffer::with_capacity(initial),
             serialized_frames: VecDeque::default(),
             half_closed: false,
             first_connection: true,
@@ -126,7 +122,9 @@ impl<
             force_stop,
             held_frame: None,
             reading_paused: false,
-        }
+        };
+        io_loop.record_buffers();
+        io_loop
     }
 
     fn reset(&mut self) {
@@ -141,12 +139,7 @@ impl<
 
     fn finish_setup(&mut self) -> Result<bool> {
         if self.connection_status.connected() {
-            let frame_max = self.configuration.frame_max();
-            self.frame_size = std::cmp::max(self.frame_size, frame_max);
-            self.receive_buffer
-                .grow(FRAMES_STORAGE * self.frame_size as usize);
-            self.send_buffer
-                .grow(FRAMES_STORAGE * self.frame_size as usize);
+            self.record_buffers();
             let heartbeat = self.configuration.heartbeat();
             if heartbeat != 0 {
                 let heartbeat = Duration::from_millis(u64::from(heartbeat) * 500); // * 1000 (ms) / 2 (half the negotiated timeout)
@@ -178,7 +171,47 @@ impl<
     }
 
     fn can_read(&mut self) -> bool {
+        if !self.paused() {
+            self.grow_for_next_frame();
+        }
         !self.paused() && self.socket_state.readable() && self.receive_buffer.available_space() > 0
+    }
+
+    /// The whole size a frame prefix advertises, once its 7 bytes are here.
+    fn next_frame_size(&self) -> Option<u64> {
+        let context = self.receive_buffer.parsing_context();
+        let header: Vec<u8> = context.iter().take(7).copied().collect();
+        (header.len() == 7 && header[0] != b'A').then(|| {
+            u64::from(u32::from_be_bytes([
+                header[3], header[4], header[5], header[6],
+            ])) + 8
+        })
+    }
+
+    /// A full receive buffer holding the start of a frame larger than itself
+    /// grows to exactly that frame, once its prefix is within the frame
+    /// ceiling. A prefix above the ceiling is refused by `parse`.
+    fn grow_for_next_frame(&mut self) {
+        if self.receive_buffer.available_space() > 0 {
+            return;
+        }
+        if let Some(size) = self.next_frame_size()
+            && size <= self.configuration.frame_ceiling()
+            && size > self.receive_buffer.capacity() as u64
+        {
+            self.receive_buffer.grow(size as usize);
+            self.record_buffers();
+        }
+    }
+
+    fn record_buffers(&self) {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering;
+            let [receive, send] = &*self.configuration.buffer_capacity;
+            receive.store(self.receive_buffer.capacity(), Ordering::Release);
+            send.store(self.send_buffer.capacity(), Ordering::Release);
+        }
     }
 
     fn can_parse(&self) -> bool {
@@ -219,14 +252,13 @@ impl<
         if self.receive_buffer.available_data() == 0 {
             return false;
         }
-        let context = self.receive_buffer.parsing_context();
-        let header: Vec<u8> = context.iter().take(7).copied().collect();
-        if header.len() == 7 && header[0] != b'A' {
-            let size = u32::from_be_bytes([header[3], header[4], header[5], header[6]]) as u64 + 8;
-            if size > u64::from(self.frame_size) {
-                return true;
-            }
+        if self
+            .next_frame_size()
+            .is_some_and(|size| size > self.configuration.frame_ceiling())
+        {
+            return true;
         }
+        let context = self.receive_buffer.parsing_context();
         !matches!(parse_frame(context), Err(error) if error.is_incomplete())
     }
 
@@ -685,6 +717,13 @@ impl<
                 Err(e) => {
                     self.send_buffer.rollback(checkpoint);
                     match e {
+                        GenError::BufferTooSmall(_)
+                            if self.send_buffer.available_data() == 0
+                                && self.grow_send_buffer(&next_msg) =>
+                        {
+                            // The empty buffer now holds exactly this frame.
+                            self.frames.retry(next_msg);
+                        }
                         GenError::BufferTooSmall(_) => {
                             // Requeue msg
                             self.frames.retry(next_msg);
@@ -702,6 +741,18 @@ impl<
             }
         }
         Ok(())
+    }
+
+    /// An empty send buffer that cannot hold the next frame grows to exactly
+    /// that frame. After Tune every method and header frame has passed the
+    /// outbound admission, and body frames are split below the ceiling.
+    fn grow_send_buffer(&mut self, frame: &AMQPFrame) -> bool {
+        let size = crate::frame_size::frame_bytes(frame);
+        let grown = usize::try_from(size).is_ok_and(|size| self.send_buffer.grow(size));
+        if grown {
+            self.record_buffers();
+        }
+        grown
     }
 
     fn handle_frames(&mut self, connection_killswitch: &KillSwitch) -> Result<bool> {
@@ -735,11 +786,8 @@ impl<
     }
 
     fn parse(&mut self, connection_killswitch: &KillSwitch) -> Result<Option<AMQPFrame>> {
-        let context = self.receive_buffer.parsing_context();
-        let header: Vec<u8> = context.iter().take(7).copied().collect();
-        if header.len() == 7 && header[0] != b'A' {
-            let size = u32::from_be_bytes([header[3], header[4], header[5], header[6]]) as u64 + 8;
-            let maximum = u64::from(self.frame_size);
+        if let Some(size) = self.next_frame_size() {
+            let maximum = self.configuration.frame_ceiling();
             if size > maximum {
                 return self
                     .critical_error(
@@ -753,6 +801,7 @@ impl<
                     .map(|_| None);
             }
         }
+        let context = self.receive_buffer.parsing_context();
         match parse_frame(context) {
             Ok((i, f)) => {
                 let consumed = self.receive_buffer.offset(i);

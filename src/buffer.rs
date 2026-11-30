@@ -66,36 +66,31 @@ impl Buffer {
         self.end = checkpoint.end;
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Grows the buffer to exactly `new_size` bytes, keeping its data in
+    /// order at the start of a new allocation: a wrapped tail is linearized,
+    /// and the old allocation is erased before it is released.
     pub(crate) fn grow(&mut self, new_size: usize) -> bool {
         if self.capacity >= new_size {
             return false;
         }
-
-        let old_capacity = self.capacity;
-        let growth = new_size - old_capacity;
-
-        self.memory.resize(new_size, 0);
-        self.capacity = new_size;
-
-        if self.end <= self.position && self.available_data > 0 {
-            // We have data and the "tail" was at the beginning of the buffer.
-            // We need to move it in the new end.
-            let (old, new) = self.memory.split_at_mut(old_capacity);
-            if self.end < growth {
-                // There is enough room in the new end for this whole "tail".
-                new.copy_from_slice(&old[..self.end]);
-                self.end += old_capacity;
-            } else {
-                // Fill the new end with as much data as we can.
-                new.copy_from_slice(&old[..growth]);
-                // We still have [growth..old_end] to move into [0..new_end]
-                // copy_within handles the overlap correctly, if any.
-                self.memory.copy_within(growth..self.end, 0);
-                // We also update the end pointer to the right location.
-                self.end -= growth;
-            }
+        let mut memory = Vec::new();
+        memory.reserve_exact(new_size);
+        let data = self.available_data;
+        if data > 0 {
+            let first = data.min(self.capacity - self.position);
+            memory.extend_from_slice(&self.memory[self.position..self.position + first]);
+            memory.extend_from_slice(&self.memory[..data - first]);
         }
-
+        memory.resize(new_size, 0);
+        let mut old = std::mem::replace(&mut self.memory, memory);
+        old.as_mut_slice().zeroize();
+        self.capacity = new_size;
+        self.position = 0;
+        self.end = data % new_size;
         true
     }
 
@@ -250,5 +245,56 @@ impl BackToTheBuffer for &mut Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         self.memory.as_mut_slice().zeroize();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn contents(buffer: &Buffer) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let context = buffer.parsing_context();
+        bytes.extend(context.iter().copied());
+        bytes
+    }
+
+    #[test]
+    fn growth_linearizes_a_wrapped_tail_of_any_length() {
+        // A tail shorter than the growth panicked in the former copy.
+        for tail in [1usize, 3, 6] {
+            let mut buffer = Buffer::with_capacity(8);
+            (&mut buffer).write_all(&[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+            buffer.consume(6);
+            let wrapped: Vec<u8> = (10..10 + tail as u8).collect();
+            (&mut buffer).write_all(&wrapped).unwrap();
+            let mut expected = vec![6, 7];
+            expected.extend(&wrapped);
+            assert_eq!(contents(&buffer), expected);
+
+            assert!(buffer.grow(13));
+            assert_eq!(buffer.capacity(), 13);
+            assert_eq!(buffer.memory.capacity(), 13);
+            assert_eq!(contents(&buffer), expected);
+            (&mut buffer).write_all(&[99]).unwrap();
+            expected.push(99);
+            assert_eq!(contents(&buffer), expected);
+            assert_eq!(buffer.consume(expected.len()), expected.len());
+            assert_eq!(buffer.available_data(), 0);
+        }
+    }
+
+    #[test]
+    fn growth_of_a_full_buffer_keeps_every_byte() {
+        let mut buffer = Buffer::with_capacity(4);
+        (&mut buffer).write_all(&[1, 2, 3, 4]).unwrap();
+        buffer.consume(2);
+        (&mut buffer).write_all(&[5, 6]).unwrap();
+        assert_eq!(buffer.available_space(), 0);
+        assert!(buffer.grow(6));
+        assert_eq!(contents(&buffer), vec![3, 4, 5, 6]);
+        assert_eq!(buffer.available_space(), 2);
+        assert!(!buffer.grow(6));
     }
 }

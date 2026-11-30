@@ -76,6 +76,26 @@ impl ConnectionStatus {
         std::mem::replace(&mut inner.state, state)
     }
 
+    /// Enters [`ConnectionState::Error`] and, on the transition into it,
+    /// records `error` as this connection's first applied error, in the same
+    /// step and before any effect of the error is published.
+    pub(crate) fn set_error_state(&self, error: &Error) -> ConnectionState {
+        let mut inner = self.write();
+        let previous = std::mem::replace(&mut inner.state, ConnectionState::Error);
+        if previous != ConnectionState::Error && inner.error.is_none() {
+            inner.error = Some(error.clone());
+        }
+        previous
+    }
+
+    /// The first error this connection applied when it entered
+    /// [`ConnectionState::Error`], if it has. Events report errors in queue
+    /// order and can overflow; this is the error that actually ended it.
+    #[must_use]
+    pub fn error(&self) -> Option<Error> {
+        self.read().error.clone()
+    }
+
     pub(crate) fn set_connecting(&self) -> Result<()> {
         self.write().set_connecting()
     }
@@ -257,11 +277,13 @@ struct StateInner {
     poison: Option<Error>,
     rejection: Option<Error>,
     remote_close: Option<Arc<ReceivedClose>>,
+    error: Option<Error>,
 }
 
 impl StateInner {
     fn set_connecting(&mut self) -> Result<()> {
         self.remote_close = None;
+        self.error = None;
         self.state = ConnectionState::Connecting;
         self.poison.take().map(Err).unwrap_or(Ok(()))
     }
@@ -269,11 +291,41 @@ impl StateInner {
     fn set_reconnecting(&mut self) {
         let _ = self.poison.take();
         self.rejection = None;
+        self.error = None;
         self.state = ConnectionState::Reconnecting;
         self.blocked = false;
     }
 
     fn poison(&mut self, err: Error) {
         self.poison = Some(err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_applied_error_is_recorded_with_the_transition_and_kept() {
+        let status = ConnectionStatus::default();
+        status.set_state(ConnectionState::Connected);
+        assert!(status.error().is_none());
+        let first = Error::from(ErrorKind::MissingHeartbeatError);
+        let second = Error::from(ErrorKind::ChannelsLimitReached);
+        assert_eq!(status.set_error_state(&first), ConnectionState::Connected);
+        assert_eq!(status.set_error_state(&second), ConnectionState::Error);
+        assert!(matches!(
+            status.error().unwrap().kind(),
+            ErrorKind::MissingHeartbeatError
+        ));
+        assert!(status.errored());
+        // A new generation records its own first error.
+        status.set_reconnecting();
+        assert!(status.error().is_none());
+        status.set_error_state(&second);
+        assert!(matches!(
+            status.error().unwrap().kind(),
+            ErrorKind::ChannelsLimitReached
+        ));
     }
 }

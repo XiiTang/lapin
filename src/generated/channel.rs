@@ -225,6 +225,7 @@ pub(crate) enum Reply {
         BasicConsumeOptions,
         FieldTable,
         Option<Consumer>,
+        crate::limits::ConsumerSlot,
     ),
     BasicCancelOk(PromiseResolver<()>),
     BasicGetOk(PromiseResolver<Option<BasicGetMessage>>),
@@ -436,6 +437,7 @@ impl Channel {
             global,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -507,6 +509,7 @@ impl Channel {
             exclusive,
             nowait,
         } = options;
+        let slot = self.configuration.consumer_slots.acquire()?;
         let (promise, resolver) = Promise::new("basic.consume");
         let reply = Reply::BasicConsumeOk(
             resolver.clone(),
@@ -515,6 +518,7 @@ impl Channel {
             options,
             creation_arguments,
             original,
+            slot,
         );
         let nowait_reply = nowait.then(|| protocol::basic::ConsumeOk {
             consumer_tag: consumer_tag.clone(),
@@ -531,6 +535,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -557,6 +562,7 @@ impl Channel {
                 options,
                 creation_arguments,
                 original,
+                slot,
             )) => self.on_basic_consume_ok_received(
                 method,
                 resolver,
@@ -565,6 +571,7 @@ impl Channel {
                 options,
                 creation_arguments,
                 original,
+                slot,
             ),
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -618,6 +625,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -655,6 +663,7 @@ impl Channel {
             protocol::basic::CancelOk { consumer_tag },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         Ok(promise)
     }
@@ -724,6 +733,7 @@ impl Channel {
             return Err(self.status.state_error("basic.publish"));
         }
 
+        self.admit_publish(&exchange, &routing_key, options, &properties)?;
         let start_hook_res = self.before_basic_publish();
         let BasicPublishOptions {
             mandatory,
@@ -765,6 +775,7 @@ impl Channel {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.publish"));
         }
+        self.admit_publish(&exchange, &routing_key, options, &properties)?;
         drop(
             self.before_basic_publish()
                 .unwrap_or_else(|| PublisherConfirm::not_requested(self.returned_messages.clone()))
@@ -833,6 +844,7 @@ impl Channel {
             no_ack,
         }));
 
+        self.admit_frames(&method)?;
         let resolver = original.unwrap_or(resolver);
         self.send_method_frame(
             method,
@@ -903,6 +915,7 @@ impl Channel {
             multiple,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_basic_ack_sent(multiple, delivery_tag);
         Ok(promise)
@@ -953,6 +966,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         Ok(promise)
     }
@@ -986,6 +1000,7 @@ impl Channel {
             protocol::basic::RecoverAsync { requeue },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_basic_recover_async_sent();
         Ok(promise)
@@ -1018,6 +1033,7 @@ impl Channel {
             protocol::basic::Recover { requeue },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1086,6 +1102,7 @@ impl Channel {
             requeue,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_basic_nack_sent(multiple, delivery_tag);
         Ok(promise)
@@ -1152,6 +1169,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1204,6 +1222,7 @@ impl Channel {
             protocol::connection::SecureOk { response },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1258,6 +1277,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         Ok(promise)
     }
@@ -1286,6 +1306,7 @@ impl Channel {
             protocol::connection::Open { virtual_host },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1353,6 +1374,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1411,6 +1433,7 @@ impl Channel {
             protocol::connection::CloseOk {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         Ok(promise)
     }
@@ -1471,6 +1494,7 @@ impl Channel {
             protocol::connection::UpdateSecret { new_secret, reason },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1521,6 +1545,7 @@ impl Channel {
             protocol::channel::Open {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1581,6 +1606,7 @@ impl Channel {
             protocol::channel::Flow { active },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1616,6 +1642,7 @@ impl Channel {
             protocol::channel::FlowOk { active },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         Ok(promise)
     }
@@ -1682,6 +1709,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1742,6 +1770,7 @@ impl Channel {
             protocol::channel::CloseOk {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_channel_close_ok_sent(error);
         Ok(promise)
@@ -1811,6 +1840,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1904,6 +1934,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1978,6 +2009,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2066,6 +2098,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2163,6 +2196,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2268,6 +2302,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2352,6 +2387,7 @@ impl Channel {
             arguments,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2429,6 +2465,7 @@ impl Channel {
             nowait,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2504,6 +2541,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2583,6 +2621,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2646,6 +2685,7 @@ impl Channel {
         let reply = Reply::TxSelectOk(resolver.clone());
         let method = AMQPClass::Tx(protocol::tx::AMQPMethod::Select(protocol::tx::Select {}));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2699,6 +2739,7 @@ impl Channel {
         let reply = Reply::TxCommitOk(resolver.clone());
         let method = AMQPClass::Tx(protocol::tx::AMQPMethod::Commit(protocol::tx::Commit {}));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2754,6 +2795,7 @@ impl Channel {
             protocol::tx::Rollback {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2817,6 +2859,7 @@ impl Channel {
             protocol::confirm::Select { nowait },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),

@@ -502,8 +502,13 @@
           {
             "name": "original",
             "type": "Option<Consumer>"
+          },
+          {
+            "name": "slot",
+            "type": "crate::limits::ConsumerSlot"
           }
         ],
+        "admission_hook": "let slot = self.configuration.consumer_slots.acquire()?;",
         "confirmation": {
           "type": "Consumer"
         },

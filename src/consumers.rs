@@ -2,6 +2,7 @@ use crate::{
     BasicProperties, Error,
     consumer::Consumer,
     error_holder::ErrorHolder,
+    limits::ConsumerSlot,
     message::Delivery,
     shared::SharedRwLock,
     types::{PayloadSize, ShortString},
@@ -14,22 +15,46 @@ use std::{
     sync::{RwLockReadGuard, RwLockWriteGuard},
 };
 
-type Inner = HashMap<ShortString, Consumer>;
+/// A registered consumer and its place in the connection's consumer limit,
+/// which this entry alone owns: handle clones given to the caller hold none.
+struct Registered {
+    consumer: Consumer,
+    _slot: Option<ConsumerSlot>,
+}
+
+impl fmt::Debug for Registered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.consumer.fmt(f)
+    }
+}
+
+type Inner = HashMap<ShortString, Registered>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Consumers(SharedRwLock<Inner>);
 
 impl Consumers {
-    pub(crate) fn register(&self, tag: ShortString, consumer: Consumer) {
-        self.write().insert(tag, consumer);
+    pub(crate) fn register(
+        &self,
+        tag: ShortString,
+        consumer: Consumer,
+        slot: Option<ConsumerSlot>,
+    ) {
+        self.write().insert(
+            tag,
+            Registered {
+                consumer,
+                _slot: slot,
+            },
+        );
     }
 
     pub(crate) fn deregister<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)
     where
         ShortString: Borrow<S>,
     {
-        if let Some(consumer) = self.write().remove(consumer_tag) {
-            consumer.cancel();
+        if let Some(registered) = self.write().remove(consumer_tag) {
+            registered.consumer.cancel();
         }
     }
 
@@ -37,8 +62,8 @@ impl Consumers {
     where
         ShortString: Borrow<S>,
     {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.start_cancel();
+        if let Some(registered) = self.read().get(consumer_tag) {
+            registered.consumer.start_cancel();
         }
     }
 
@@ -49,7 +74,8 @@ impl Consumers {
     ) where
         ShortString: Borrow<S>,
     {
-        if let Some(consumer) = self.read().get(consumer_tag) {
+        if let Some(registered) = self.read().get(consumer_tag) {
+            let consumer = &registered.consumer;
             consumer.start_new_delivery(message(consumer.error()));
         }
     }
@@ -63,8 +89,10 @@ impl Consumers {
     ) where
         ShortString: Borrow<S>,
     {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.handle_content_header_frame(size, properties, reservation);
+        if let Some(registered) = self.read().get(consumer_tag) {
+            registered
+                .consumer
+                .handle_content_header_frame(size, properties, reservation);
         }
     }
 
@@ -76,41 +104,46 @@ impl Consumers {
     ) where
         ShortString: Borrow<S>,
     {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.handle_body_frame(remaining_size, payload);
+        if let Some(registered) = self.read().get(consumer_tag) {
+            registered
+                .consumer
+                .handle_body_frame(remaining_size, payload);
         }
     }
 
     pub(crate) fn drop_prefetched_messages(&self) {
-        for consumer in self.read().values() {
-            consumer.drop_prefetched_messages();
+        for registered in self.read().values() {
+            registered.consumer.drop_prefetched_messages();
         }
     }
 
     pub(crate) fn start_cancel(&self) {
-        for consumer in self.read().values() {
-            consumer.start_cancel();
+        for registered in self.read().values() {
+            registered.consumer.start_cancel();
         }
     }
 
     pub(crate) fn cancel(&self) {
-        for (_, consumer) in self.write().drain() {
-            consumer.cancel();
+        for (_, registered) in self.write().drain() {
+            registered.consumer.cancel();
         }
     }
 
     pub(crate) fn error(&self, error: Error, recover: bool) {
-        for (_, consumer) in self.write().drain() {
+        for (_, registered) in self.write().drain() {
             if recover {
-                consumer.send_error(error.clone());
+                registered.consumer.send_error(error.clone());
             } else {
-                consumer.set_error(error.clone());
+                registered.consumer.set_error(error.clone());
             }
         }
     }
 
     pub(crate) fn topology(&self) -> Vec<Consumer> {
-        self.read().values().cloned().collect()
+        self.read()
+            .values()
+            .map(|registered| registered.consumer.clone())
+            .collect()
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Inner> {

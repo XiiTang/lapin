@@ -89,6 +89,9 @@ impl Channel {
     }
 
     {{/unless ~}}
+    {{#if method.metadata.carry_headers ~}}
+    self.admit_publish(&exchange, &routing_key, options, &properties)?;
+    {{/if ~}}
     {{#if method.metadata.start_hook ~}}
     {{#if method.metadata.start_hook.returns ~}}let start_hook_res = {{/if ~}}self.before_{{snake class.name false}}_{{snake method.name false}}({{#if method.metadata.start_hook.params ~}}{{#each method.metadata.start_hook.params as |param| ~}}{{#unless @first ~}}, {{/unless ~}}{{param}}{{/each ~}}{{/if ~}});
     {{/if ~}}
@@ -111,6 +114,9 @@ impl Channel {
     {{/unless ~}}
     {{/each_argument ~}}
     {{/unless ~}}
+    {{#if method.metadata.admission_hook ~}}
+    {{method.metadata.admission_hook}}
+    {{/if ~}}
     {{#unless method.metadata.carry_headers ~}}
     let (promise, resolver) = Promise::new("{{class.name}}.{{method.name}}");
     {{/unless ~}}
@@ -138,6 +144,9 @@ impl Channel {
       {{/each_argument ~}}
     }));
 
+    {{#unless method.metadata.carry_headers ~}}
+    self.admit_frames(&method)?;
+    {{/unless ~}}
     {{#if method.metadata.carry_headers ~}}
     self.send_method_frame_with_body("{{class.name}}.{{method.name}}", method, payload, properties, start_hook_res)
     {{else}}
@@ -175,6 +184,7 @@ impl Channel {
     if !self.status.connected() {
       return Err(self.status.state_error("basic.publish"));
     }
+    self.admit_publish(&exchange, &routing_key, options, &properties)?;
     drop(self.before_basic_publish()
       .unwrap_or_else(|| PublisherConfirm::not_requested(self.returned_messages.clone()))
       .into_completion()

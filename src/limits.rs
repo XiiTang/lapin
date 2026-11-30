@@ -36,6 +36,62 @@ impl ResourceLimit {
         .into()
     }
 }
+/// Which local outbound or registration bound refused an operation before
+/// anything was sent. The connection and its other work continue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundLimit {
+    /// Bytes in one whole outbound method or content-header frame, against
+    /// the connection's frame ceiling.
+    FrameBytes,
+    /// Consumers registered or opening on one physical connection.
+    Consumers,
+}
+impl OutboundLimit {
+    pub(crate) fn exceeded(self, maximum: u64, observed: u64) -> crate::Error {
+        crate::ErrorKind::OutboundLimitExceeded {
+            limit: self,
+            maximum,
+            observed,
+        }
+        .into()
+    }
+}
+
+/// Consumers registered or opening on one physical connection.
+pub(crate) const CONSUMER_SLOTS: usize = 256;
+
+/// The per-connection count of registered or opening consumers. A slot is
+/// taken before Basic.Consume is queued, travels with the ConsumeOk
+/// expectation and then belongs to the consumer-map entry, so it returns
+/// exactly when lapin deregisters the consumer or the expectation fails.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ConsumerSlots(Arc<std::sync::atomic::AtomicUsize>);
+impl ConsumerSlots {
+    pub(crate) fn acquire(&self) -> crate::Result<ConsumerSlot> {
+        use std::sync::atomic::Ordering;
+        let previous = self.0.fetch_add(1, Ordering::AcqRel);
+        if previous >= CONSUMER_SLOTS {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+            return Err(
+                OutboundLimit::Consumers.exceeded(CONSUMER_SLOTS as u64, previous as u64 + 1)
+            );
+        }
+        Ok(ConsumerSlot(self.0.clone()))
+    }
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+/// One consumer's place in [`ConsumerSlots`]; returned on drop. Not `Clone`.
+#[derive(Debug)]
+pub(crate) struct ConsumerSlot(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ConsumerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Budget(Arc<Inner>);
 struct Inner {

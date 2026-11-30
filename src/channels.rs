@@ -261,7 +261,7 @@ impl Channels {
     fn apply_connection_error(&self, error: Error) {
         let error = self.connection_status.retain_remote_close(error);
         // Do nothing if we were already in error
-        if let ConnectionState::Error = self.connection_status.set_state(ConnectionState::Error) {
+        if let ConnectionState::Error = self.connection_status.set_error_state(&error) {
             return;
         }
 

@@ -443,7 +443,50 @@ impl Channel {
 
     #[cfg(test)]
     pub(crate) fn register_consumer(&self, tag: ShortString, consumer: Consumer) {
-        self.consumers.register(tag, consumer);
+        self.consumers.register(tag, consumer, None);
+    }
+
+    /// Refuses a method whose whole frame would exceed the connection's
+    /// frame ceiling, before anything is queued or registered for it.
+    pub(crate) fn admit_frames(&self, method: &AMQPClass) -> Result<()> {
+        let maximum = self.configuration.frame_ceiling();
+        let observed = crate::frame_size::method_frame_bytes(method);
+        if observed > maximum {
+            return Err(crate::OutboundLimit::FrameBytes.exceeded(maximum, observed));
+        }
+        Ok(())
+    }
+
+    /// Refuses a publication whose method or content-header frame would
+    /// exceed the connection's frame ceiling. The publication entries run the
+    /// same check before registering a confirmation; a caller that books the
+    /// publication itself runs it first. Body frames are split below the
+    /// ceiling and never refused.
+    pub fn admit_publish(
+        &self,
+        exchange: &ShortString,
+        routing_key: &ShortString,
+        options: BasicPublishOptions,
+        properties: &BasicProperties,
+    ) -> Result<()> {
+        let BasicPublishOptions {
+            mandatory,
+            immediate,
+        } = options;
+        self.admit_frames(&AMQPClass::Basic(protocol::basic::AMQPMethod::Publish(
+            protocol::basic::Publish {
+                exchange: exchange.clone(),
+                routing_key: routing_key.clone(),
+                mandatory,
+                immediate,
+            },
+        )))?;
+        let maximum = self.configuration.frame_ceiling();
+        let observed = crate::frame_size::header_frame_bytes(properties);
+        if observed > maximum {
+            return Err(crate::OutboundLimit::FrameBytes.exceeded(maximum, observed));
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1271,7 +1314,7 @@ impl Channel {
         self.status.set_send_flow(method.active);
         self.events_sender.send_flow(method.active);
         let channel = self.clone();
-        self.internal_rpc.spawn(async move {
+        self.internal_rpc.spawn_peer_reply(async move {
             channel
                 .channel_flow_ok(ChannelFlowOkOptions {
                     active: method.active,
@@ -1307,7 +1350,7 @@ impl Channel {
         self.set_closing(error.clone());
         let channel = self.clone();
         self.internal_rpc
-            .spawn(async move { channel.channel_close_ok(error).await });
+            .spawn_peer_reply(async move { channel.channel_close_ok(error).await });
         Ok(())
     }
 
@@ -1483,6 +1526,7 @@ impl Channel {
         options: BasicConsumeOptions,
         arguments: FieldTable,
         original: Option<Consumer>,
+        slot: crate::limits::ConsumerSlot,
     ) -> Result<()> {
         let consumer = original.unwrap_or_else(|| {
             Consumer::new(
@@ -1495,7 +1539,7 @@ impl Channel {
             )
         });
         self.consumers
-            .register(method.consumer_tag, consumer.clone());
+            .register(method.consumer_tag, consumer.clone(), Some(slot));
         resolver.resolve(consumer);
         Ok(())
     }
@@ -1531,8 +1575,9 @@ impl Channel {
         self.deregister_consumer(method.consumer_tag.as_str());
         if !method.nowait {
             let channel = self.clone();
-            self.internal_rpc
-                .spawn(async move { channel.basic_cancel_ok(method.consumer_tag).await });
+            self.internal_rpc.spawn_peer_reply(async move {
+                channel.basic_cancel_ok(method.consumer_tag).await
+            });
         }
         Ok(())
     }

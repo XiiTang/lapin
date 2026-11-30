@@ -156,6 +156,17 @@ pub enum ErrorKind {
     },
     /// An operation belongs to an invalidated channel generation.
     StaleGeneration,
+    /// A local bound refused an operation before anything was sent: a whole
+    /// outbound frame above the connection's frame ceiling, or a consumer
+    /// beyond the connection's consumer limit. Nothing is ended.
+    OutboundLimitExceeded {
+        /// The local bound that refused the operation.
+        limit: crate::OutboundLimit,
+        /// The bound, in the limit's units.
+        maximum: u64,
+        /// The refused value: the encoded frame size, or the consumer count.
+        observed: u64,
+    },
 
     /// The broker did not send a heartbeat within the negotiated timeout.
     MissingHeartbeatError,
@@ -288,6 +299,7 @@ impl Error {
             ErrorKind::NoDefaultRuntime
             | ErrorKind::ResourceLimitExceeded { .. }
             | ErrorKind::FrameTooLarge { .. }
+            | ErrorKind::OutboundLimitExceeded { .. }
             | ErrorKind::StaleGeneration => false,
 
             ErrorKind::MissingHeartbeatError => true,
@@ -354,6 +366,14 @@ impl fmt::Display for Error {
                 write!(f, "AMQP peer frame size {observed} exceeds {maximum}")
             }
             ErrorKind::StaleGeneration => write!(f, "AMQP channel generation is stale"),
+            ErrorKind::OutboundLimitExceeded {
+                limit,
+                maximum,
+                observed,
+            } => write!(
+                f,
+                "AMQP outbound {limit:?} limit {maximum} exceeded: {observed}"
+            ),
 
             ErrorKind::MissingHeartbeatError => {
                 write!(f, "no heartbeat received from server for too long")

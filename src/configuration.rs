@@ -109,6 +109,10 @@ pub(crate) struct NegotiatedConfig {
     inner: Arc<RwLock<Inner>>,
     pub(crate) budget: Option<crate::limits::Budget>,
     pub(crate) collect_topology: bool,
+    pub(crate) consumer_slots: crate::limits::ConsumerSlots,
+    /// The receive and send buffer capacities the I/O loop last set.
+    #[cfg(test)]
+    pub(crate) buffer_capacity: Arc<[std::sync::atomic::AtomicUsize; 2]>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -125,6 +129,9 @@ impl NegotiatedConfig {
         Self {
             collect_topology,
             budget: limits.map(crate::limits::Budget::new),
+            consumer_slots: Default::default(),
+            #[cfg(test)]
+            buffer_capacity: Default::default(),
             inner: Arc::new(RwLock::new(Inner {
                 frame_max: uri.query.frame_max.unwrap_or_default(),
                 channel_max: uri.query.channel_max.unwrap_or_default(),
@@ -143,6 +150,16 @@ impl NegotiatedConfig {
 
     pub(crate) fn frame_max(&self) -> FrameSize {
         self.read_inner().frame_max
+    }
+
+    /// The largest whole frame either side may send now: the proposal
+    /// before Tune and the negotiated value from Tune on, never below the
+    /// protocol's minimum frame size.
+    pub(crate) fn frame_ceiling(&self) -> u64 {
+        u64::from(std::cmp::max(
+            protocol::constants::FRAME_MIN_SIZE,
+            self.frame_max(),
+        ))
     }
 
     pub(crate) fn set_frame_max(&self, frame_max: FrameSize) {
