@@ -1628,3 +1628,185 @@ close_during_async_authentication_retains_peer_facts,
 canceled_async_authentication_rejects_handshake_and_drains_resources,
 abandoned_native_handshake_completes_to_its_owner_on_stop} all passed. Boundless
 protocols::amqp::tests::a_broker_ending_the_connect_fails_it passed as well.
+
+## Bound native memory by actual frames and plain counts (Boundless AMQP 0-9-1 memory batch)
+
+Boundless stops charging AMQP 0-9-1 connections a configured native block and
+instead requires every native store that can grow to have a plain limit
+(Boundless design `design-amqp.md`, "Native limits" and "Fork work"). Six
+patches. Each keeps upstream's code path and changes only the bound.
+
+### Lazy buffers
+
+**Reason.** `IoLoop::new` sized both buffers to `32 × max(FRAME_MIN_SIZE, proposal)` and
+`finish_setup` grew them to `32 × negotiated frame_max`. A peer offering 0 to a
+client that proposed nothing selects `u32::MAX`, so `finish_setup` asked for two
+zero-filled `Vec::resize` calls of about 128 GiB; RabbitMQ's 131,072 offer cost
+8 MiB per idle connection. `Buffer::grow` also copied a wrapped tail with
+`copy_from_slice` between slices of different lengths, which panics when the
+tail is shorter than the growth.
+
+**Check point.** Both buffers start at `FRAME_MIN_SIZE`, which amq-protocol
+defines as 8,192 bytes.
+`IoLoop::can_read` (the one place that decides whether to read) grows a full
+receive buffer whose next frame prefix advertises more than its capacity to
+exactly that frame, and only when the prefix is within the frame ceiling
+`NegotiatedConfig::frame_ceiling` = `max(FRAME_MIN_SIZE, frame_max)`: the proposal before
+Tune and the negotiated value from Tune on, so a lower offer governs before
+OpenOk. A prefix above it is refused by `parse` with `FrameTooLarge`, as
+before, and never grows anything. `IoLoop::serialize` grows an empty send
+buffer to exactly the next frame's encoded size (`frame_size::frame_bytes`,
+measured without allocating it). `Buffer::grow` reserves exactly, linearizes
+the data into the new allocation and erases the old one. Buffers never shrink.
+
+**What upstream does.** v4.11.0 has the same eager `32 × frame_size` sizing
+and the same `grow` copy. Reads, parsing, `FrameTooLarge`, write order,
+`serialized_frames` receipts and rejection on close are unchanged; only how
+much backing each buffer has differs.
+
+### Outbound whole-frame admission
+
+**Reason.** Methods and content headers were queued whole with no size check;
+only bodies were split at `frame_max − 8`. A Program's long table argument or
+header could reach the send buffer above the negotiated size, which the
+broker refuses by closing the connection, and with lazy buffers it would size
+the send buffer.
+
+**Check point.** `Channel::admit_frames` measures the encoded method frame
+(`frame_size::method_frame_bytes`, a counting writer, no allocation) against
+the frame ceiling and refuses above it with the new
+`ErrorKind::OutboundLimitExceeded { limit: OutboundLimit::FrameBytes,
+maximum, observed }`, where `observed` is the whole encoded frame size. Every
+generated `*_completion` calls it after building its method and before
+anything is queued (template `templates/channel.rs`); this covers Start-Ok and
+Secure-Ok against the pre-Tune ceiling. `Channel::admit_publish` measures the
+Basic.Publish method and its content header and is public for a caller that
+books a publication itself; `basic_publish_completion` and
+`basic_publish_split_completion` call it before `before_basic_publish`, so a
+refused publication registers no confirmation and takes no delivery tag. The
+three completions with a start hook (Connection.Close-Ok, Channel.Close,
+Basic.Cancel) run it after the hook; their frames are bounded by short strings
+far below the 8,192 floor, so their admission cannot refuse. A refusal ends
+nothing: no expected reply, no dispatch observer, no channel or connection
+error. `OutboundLimitExceeded` is not recoverable.
+
+**What upstream does.** v4.11.0 queues the frame and lets the broker close the
+connection. Body fragmentation is unchanged.
+
+### Consumer slots
+
+**Reason.** `Consumers::register` had no count, and a native consumer lives
+until lapin deregisters it, including after the embedding application has
+dropped its handle (Boundless suppresses the drop's Cancel on supplied
+connections).
+
+**Check point.** At most 256 consumers registered or opening per connection
+(`limits::CONSUMER_SLOTS`, counter in `NegotiatedConfig::consumer_slots`).
+`basic_consume_completion` takes a `ConsumerSlot` before the frame
+(`admission_hook` in `templates/lapin.json`); the 257th returns
+`OutboundLimitExceeded { Consumers, 256, 257 }` with nothing sent. The slot
+travels in the ConsumeOk expectation and then belongs to the consumer-map
+entry only (`consumers::Registered`), not to handle clones, so it returns
+exactly at deregistration (CancelOk, peer Basic.Cancel, channel or connection
+end) or when the expectation fails. Cancel admission and correlation are
+unchanged.
+
+**What upstream does.** No count. Registration, deregistration and Cancel
+paths are otherwise identical.
+
+### Peer-requested reply count
+
+**Reason.** Replies the peer asks for (CancelOk for `nowait = false`, FlowOk,
+Channel.CloseOk) were spawned as tasks with no count. While the broker keeps
+the connection blocked or the socket cannot drain, none is written: Boundless
+reproduced 20,000 unwritten CancelOk growing the process by more than 2 MiB.
+
+**Check point.** `InternalRPCHandle::spawn_peer_reply`, the only path the
+three handlers use, counts a reply from spawn until its frame is written,
+rejected or its task is dropped. The 257th ends the connection with
+`ResourceLimitExceeded { InternalRpcQueueMessages, 256, Some(257) }`. Reading
+is not paused instead: a paused reader would never read Connection.Unblocked,
+and the missing-heartbeat check is suspended while paused.
+
+**What upstream does.** Spawns each reply with no bound. Connection.Close-Ok
+keeps its own lifecycle path.
+
+### Heartbeat dedupe
+
+**Reason.** One `SendHeartbeat` per interval queued a heartbeat frame even
+when the previous one was still unwritten, so blocked writes accumulated them.
+
+**Check point.** The `SendHeartbeat` handler skips while the previous
+heartbeat frame is unwritten. The guard clears when that frame is written or
+rejected, or its task is dropped, so it belongs to its generation.
+
+**What upstream does.** Queues one per interval regardless. The heartbeat
+interval, the missing-heartbeat check and the pause rule are unchanged.
+
+### First connection error
+
+**Reason.** A connection error is published as an event. When the event queue
+is full, `EventStream` reports `EventQueueMessages` first (Boundless #1081),
+so an embedder booking the first error event would report the overflow
+instead of the error that ended the connection.
+
+**Check point.** `Channels::apply_connection_error` enters Error through
+`ConnectionStatus::set_error_state`, which records the error in the same step
+as the transition, first one only, under the shutdown guard and before the
+error event is published. `ConnectionStatus::error()` reads it. A new
+connection attempt or reconnect clears it.
+
+**What upstream does.** No record; the event and the state transition are
+otherwise unchanged.
+
+### Boundless code relying on these patches
+
+- `protocols::amqp` maps `OutboundLimitExceeded` to `limit_exceeded /
+  amqp091_frame_bytes` and `amqp091_consumers` on the operation, outside the
+  physical-error set, and calls `Channel::admit_publish` before booking a
+  publication.
+- `ConnectionErrors::event` books `ConnectionStatus::error()` as an errored
+  connection's end.
+- The native limits and their values are listed in Boundless's AMQP guide.
+
+### Regression evidence
+
+Code at `477c764`, macOS arm64, through the Boundless pool:
+
+- `cargo nextest run --no-default-features --features tokio,smol --lib
+  --test supplied_driver --test connection_close --test remote_close_observer
+  --test connection_retry --no-fail-fast` (run `rt-4642807531764273840ca7abe43e55a4`):
+  exit 0, 139 passed. New tests:
+  - `frame_size::tests::measures_what_the_generator_writes`;
+  - `buffer::tests::growth_linearizes_a_wrapped_tail_of_any_length` and
+    `growth_of_a_full_buffer_keeps_every_byte` (the wrapped-tail copy that
+    panics at `a939740`);
+  - `connection_status::tests::the_first_applied_error_is_recorded_with_the_transition_and_kept`;
+  - in `connection::memory_limit_tests`, each against a scripted TCP peer:
+    `an_idle_connection_keeps_minimum_buffers_whatever_it_negotiates`
+    (16 MiB negotiated, both buffers stay 8,192);
+    `a_large_frame_after_an_earlier_one_grows_the_buffer_to_exactly_its_size`
+    (a ~200 KB header behind a GetOk in one write);
+    `an_oversized_frame_prefix_is_refused_without_growth` and
+    `a_lower_tune_offer_governs_before_open_ok` (`FrameTooLarge {8192, 9000}`);
+    `bodies_fragment_and_reassemble_across_smaller_buffers` (100 KB both ways,
+    buffers stay 8,192);
+    `outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent`
+    (8,193-byte declare and header refused, nothing written, no delivery tag
+    taken; 8,192 sent and acked);
+    `a_start_ok_over_the_pre_tune_ceiling_fails_the_handshake_locally`;
+    `consumer_slots_bound_registered_consumers_and_follow_deregistration`
+    (257th refused with no frame; CancelOk, peer Basic.Cancel and channel
+    close return slots while handles are kept);
+    `peer_replies_wait_while_blocked_and_drain_after_unblocked` (256) and
+    `the_257th_outstanding_peer_reply_ends_the_connection`;
+    `one_heartbeat_waits_while_writes_are_blocked`.
+- The same `memory_limit_tests` with `--stress-count 10`
+  (run `rt-70bcfdb019404fe1bdb26e54b1127349`): exit 0, 10/10.
+- `cargo clippy --no-default-features --features tokio,smol --all-targets --
+  -D warnings` (run `rt-13b1ba3cbc4f4699a17bcc636955abf6`): exit 0 with two
+  lints already failing at `a939740` silenced in the checked copy only
+  (`unused_qualifications` at `channels.rs` `apply_connection_error`'s
+  IOError match, `must_use_candidate` on `DispatchKey::same`).
+- `cargo fmt --check`: the only difference is `promise.rs`'s
+  `map_dispatch` test, unchanged since `a939740`.
