@@ -1759,6 +1759,53 @@ connection attempt or reconnect clears it.
 **What upstream does.** No record; the event and the state transition are
 otherwise unchanged.
 
+### The agreed frame size is the wire limit (review r1)
+
+**Reason.** `frame_ceiling()` returned at least amq-protocol's
+`FRAME_MIN_SIZE` (8,192) while `frame_max`, TuneOk, Info and body
+fragmentation used the negotiated value, and `set_frame_max` rounded a lower
+peer offer up to 8,192. With a 4,096 proposal against an offer of 0 or 4,096,
+or a 4,096 offer against a larger proposal, outbound admission and the
+incoming prefix check let through frames between the agreed size and 8,192
+that the broker refuses, or (for the offer) TuneOk disagreed with the offer.
+
+**Check point.** `NegotiatedConfig::settle_frame_max`, called at the end of
+`tune_connection_configuration` before TuneOk is sent, marks the frame size
+settled and raises it to at least the AMQP 0-9-1 frame-min-size (4,096).
+`frame_ceiling()` then returns exactly `frame_max`, the value TuneOk sent,
+for `admit_frames`, `admit_publish`, the incoming prefix check and buffer
+growth; body fragmentation and the consumed-length check already read
+`frame_max`. Before Tune the ceiling stays `max(8192, proposal)`.
+`set_frame_max` clamps at 4,096 instead of 8,192. Buffers still start at
+8,192 bytes.
+
+**What upstream does.** v4.11.0 clamps a negotiated `frame_max` to
+`FRAME_MIN_SIZE` (8,192) and has no outbound check; its incoming check reads
+`frame_max`. amqplib (`lib/connection.js`) and amqp091-go (`spec091.go`,
+`FrameMinSize = 4096`) use 4,096 as the protocol minimum and send the
+negotiated value.
+
+### Serialized receipts take the recorded first error (review r1)
+
+**Reason.** `IoLoop::critical_error` passed its own transport or state error
+to the handshake resolver, `clear_serialized_frames` and the driver's result
+after `set_connection_error`, which keeps an earlier applied error (for
+example the peer-reply limit applied by the RPC worker). A publication whose
+final frame was still serialized was then rejected with the later write
+failure, and an embedder booking that receipt recorded a cause other than
+the connection's first.
+
+**Check point.** `critical_error` applies the error, then answers the
+handshake resolver, every serialized receipt and its own result with
+`ConnectionStatus::error()` when one is recorded; `clear_serialized_frames`
+reads the same record for its other callers (end of the I/O loop, the
+half-closed handshake). Before any error is recorded, the error passed in is
+the first and is used as before.
+
+**What upstream does.** v4.11.0 rejects serialized frames and the handshake
+resolver with the error `critical_error` received; it keeps no first-error
+record.
+
 ### Boundless code relying on these patches
 
 - `protocols::amqp` maps `OutboundLimitExceeded` to `limit_exceeded /

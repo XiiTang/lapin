@@ -92,6 +92,11 @@ async fn start(stream: &mut TcpStream) {
 /// Start, Tune with `frame_max` and `heartbeat`, and the client's TuneOk and
 /// Open, with OpenOk left to the caller.
 async fn tuned(listener: TcpListener, frame_max: u32, heartbeat: u16) -> TcpStream {
+    tuned_to(listener, frame_max, heartbeat, frame_max).await
+}
+/// [`tuned`] with the peer offering `frame_max` and the client's TuneOk
+/// agreeing on `agreed`.
+async fn tuned_to(listener: TcpListener, frame_max: u32, heartbeat: u16, agreed: u32) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
     start(&mut stream).await;
     assert!(matches!(
@@ -113,7 +118,7 @@ async fn tuned(listener: TcpListener, frame_max: u32, heartbeat: u16) -> TcpStre
     else {
         panic!("Connection.TuneOk expected")
     };
-    assert_eq!(tune_ok.frame_max, frame_max);
+    assert_eq!(tune_ok.frame_max, agreed);
     assert!(matches!(
         read(&mut stream).await,
         AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Open(_)))
@@ -121,7 +126,15 @@ async fn tuned(listener: TcpListener, frame_max: u32, heartbeat: u16) -> TcpStre
     stream
 }
 async fn established(listener: TcpListener, frame_max: u32, heartbeat: u16) -> TcpStream {
-    let mut stream = tuned(listener, frame_max, heartbeat).await;
+    established_to(listener, frame_max, heartbeat, frame_max).await
+}
+async fn established_to(
+    listener: TcpListener,
+    frame_max: u32,
+    heartbeat: u16,
+    agreed: u32,
+) -> TcpStream {
+    let mut stream = tuned_to(listener, frame_max, heartbeat, agreed).await;
     send(
         &mut stream,
         0,
@@ -299,17 +312,27 @@ async fn an_oversized_frame_prefix_is_refused_without_growth() {
 /// A peer's lower Tune offer is the ceiling from TuneOk on, before OpenOk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lower_tune_offer_governs_before_open_ok() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let peer = tokio::spawn(async move {
-        let mut stream = tuned(listener, 8192, 0).await;
-        stream.write_all(&oversized_prefix(9000)).await.unwrap();
-        let mut rest = Vec::new();
-        let _ = stream.read_to_end(&mut rest).await;
-    });
-    let error = connect(address, "?frame_max=131072").await.unwrap_err();
-    assert_frame_too_large(&error, 8192, 9000);
-    ends(peer).await.unwrap();
+    // The peer's offer, the client's proposal and the size TuneOk agrees.
+    for (offer, query, agreed) in [
+        (8192, "?frame_max=131072", 8192),
+        (4096, "?frame_max=131072", 4096),
+        (0, "?frame_max=4096", 4096),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let mut stream = tuned_to(listener, offer, 0, agreed).await;
+            stream
+                .write_all(&oversized_prefix(agreed + 1))
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+        });
+        let error = connect(address, query).await.unwrap_err();
+        assert_frame_too_large(&error, u64::from(agreed), u64::from(agreed) + 1);
+        ends(peer).await.unwrap();
+    }
 }
 
 /// Bodies larger than any buffer fragment and reassemble both ways; each
@@ -398,6 +421,19 @@ async fn bodies_fragment_and_reassemble_across_smaller_buffers() {
 /// ceiling is sent, and sibling work continues on the same connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent() {
+    // The peer's offer, the client's proposal and the size TuneOk agrees.
+    for (offer, query, agreed) in [
+        (8192, "", 8192u32),
+        (4096, "?frame_max=131072", 4096),
+        (0, "?frame_max=4096", 4096),
+    ] {
+        outbound_refusals(offer, query, agreed).await;
+    }
+}
+/// At the agreed frame size, one byte more is refused locally with nothing
+/// sent and no delivery tag taken; exactly that size is sent, and the
+/// sibling channel's work completes.
+async fn outbound_refusals(offer: u32, query: &str, agreed: u32) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     // A declare and a header of exactly `size` whole bytes.
@@ -412,7 +448,7 @@ async fn outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent() 
         BasicProperties::default().with_headers(table((size - base) as usize))
     };
     let peer = tokio::spawn(async move {
-        let mut stream = established(listener, 8192, 0).await;
+        let mut stream = established_to(listener, offer, 0, agreed).await;
         open_channel(&mut stream, 1).await;
         open_channel(&mut stream, 2).await;
         // The refused declare on channel 1 never arrives: Confirm.Select does.
@@ -434,7 +470,7 @@ async fn outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent() 
         let (AMQPFrame::Header(2, _), size) = read_sized(&mut stream).await else {
             panic!("content header expected")
         };
-        assert_eq!(size, 8192);
+        assert_eq!(size, agreed as usize);
         assert!(matches!(
             read_sized(&mut stream).await,
             (AMQPFrame::Body(2, _), _)
@@ -454,7 +490,7 @@ async fn outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent() 
         else {
             panic!("Queue.Declare expected")
         };
-        assert_eq!(size, 8192);
+        assert_eq!(size, agreed as usize);
         send(
             &mut stream,
             1,
@@ -467,14 +503,23 @@ async fn outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent() 
         .await;
         close(&mut stream).await;
     });
-    let connection = connect(address, "").await.unwrap();
+    let connection = connect(address, query).await.unwrap();
     let one = ends(connection.create_channel()).await.unwrap();
     let two = ends(connection.create_channel()).await.unwrap();
     let refused = one
-        .queue_declare("q".into(), Default::default(), declare_of(8193))
+        .queue_declare(
+            "q".into(),
+            Default::default(),
+            declare_of(u64::from(agreed) + 1),
+        )
         .await
         .unwrap_err();
-    assert_outbound(&refused, OutboundLimit::FrameBytes, 8192, 8193);
+    assert_outbound(
+        &refused,
+        OutboundLimit::FrameBytes,
+        u64::from(agreed),
+        u64::from(agreed) + 1,
+    );
     ends(two.confirm_select(ConfirmSelectOptions::default()))
         .await
         .unwrap();
@@ -484,33 +529,47 @@ async fn outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent() 
             "q".into(),
             BasicPublishOptions::default(),
             b"x",
-            headers_of(8193),
+            headers_of(u64::from(agreed) + 1),
         )
         .await
         .unwrap_err();
-    assert_outbound(&refused, OutboundLimit::FrameBytes, 8192, 8193);
+    assert_outbound(
+        &refused,
+        OutboundLimit::FrameBytes,
+        u64::from(agreed),
+        u64::from(agreed) + 1,
+    );
     let refused = two
         .admit_publish(
             &"".into(),
             &"q".into(),
             BasicPublishOptions::default(),
-            &headers_of(8193),
+            &headers_of(u64::from(agreed) + 1),
         )
         .unwrap_err();
-    assert_outbound(&refused, OutboundLimit::FrameBytes, 8192, 8193);
+    assert_outbound(
+        &refused,
+        OutboundLimit::FrameBytes,
+        u64::from(agreed),
+        u64::from(agreed) + 1,
+    );
     let confirm = ends(two.basic_publish(
         "".into(),
         "q".into(),
         BasicPublishOptions::default(),
         b"x",
-        headers_of(8192),
+        headers_of(u64::from(agreed)),
     ))
     .await
     .unwrap();
     assert!(ends(confirm).await.unwrap().is_ack());
-    ends(one.queue_declare("q".into(), Default::default(), declare_of(8192)))
-        .await
-        .unwrap();
+    ends(one.queue_declare(
+        "q".into(),
+        Default::default(),
+        declare_of(u64::from(agreed)),
+    ))
+    .await
+    .unwrap();
     assert!(connection.status().connected());
     ends(connection.close(200, "done".into())).await.unwrap();
     ends(peer).await.unwrap();

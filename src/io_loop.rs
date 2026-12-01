@@ -495,17 +495,25 @@ impl<
             return Err(error);
         }
 
+        self.stop();
+        self.channels.set_connection_error(error.clone());
+        // The connection's recorded first error answers what this failure
+        // ends: the handshake, every serialized receipt and the driver's
+        // result. A later transport or state error is only how it showed.
+        let error = self.connection_status.error().unwrap_or(error);
         if let Some(resolver) = self.frames.connection_resolver(0) {
             resolver.reject(error.clone());
         }
-        self.stop();
-        self.channels.set_connection_error(error.clone());
         self.clear_serialized_frames(error.clone());
         Err(error)
     }
 
     fn clear_serialized_frames(&mut self, error: Error) {
-        let error = error.with_remote_close(self.connection_status.remote_close());
+        let error = self
+            .connection_status
+            .error()
+            .unwrap_or(error)
+            .with_remote_close(self.connection_status.remote_close());
         if !self.serialized_frames.is_empty() {
             trace!(
                 "We're quitting but had leftover frames, tag them as 'not sent' with current error"

@@ -122,7 +122,14 @@ struct Inner {
     channel_max: ChannelId,
     frame_max: FrameSize,
     heartbeat: Heartbeat,
+    /// Tune has settled `frame_max` as the size both sides use.
+    frame_settled: bool,
 }
+
+/// AMQP 0-9-1's frame-min-size. amq-protocol's generated `FRAME_MIN_SIZE`
+/// is 8192; the specification, amqplib and amqp091-go use 4096, and a
+/// negotiated value below 8192 is the wire limit both sides keep.
+const FRAME_MIN_0_9_1: FrameSize = 4096;
 
 impl NegotiatedConfig {
     fn new(uri: &AMQPUri, limits: Option<crate::ReceiveLimits>, collect_topology: bool) -> Self {
@@ -136,6 +143,7 @@ impl NegotiatedConfig {
                 frame_max: uri.query.frame_max.unwrap_or_default(),
                 channel_max: uri.query.channel_max.unwrap_or_default(),
                 heartbeat: uri.query.heartbeat.unwrap_or_default(),
+                frame_settled: false,
             })),
         }
     }
@@ -152,19 +160,30 @@ impl NegotiatedConfig {
         self.read_inner().frame_max
     }
 
-    /// The largest whole frame either side may send now: the proposal
-    /// before Tune and the negotiated value from Tune on, never below the
-    /// protocol's minimum frame size.
+    /// The largest whole frame either side may send now. From Tune on it
+    /// is exactly the negotiated value, the one TuneOk sent; before Tune it
+    /// is the proposal, never below amq-protocol's minimum frame size.
     pub(crate) fn frame_ceiling(&self) -> u64 {
+        let inner = self.read_inner();
+        if inner.frame_settled {
+            return u64::from(inner.frame_max);
+        }
         u64::from(std::cmp::max(
             protocol::constants::FRAME_MIN_SIZE,
-            self.frame_max(),
+            inner.frame_max,
         ))
     }
 
     pub(crate) fn set_frame_max(&self, frame_max: FrameSize) {
-        let frame_max = std::cmp::max(frame_max, protocol::constants::FRAME_MIN_SIZE);
-        self.write_inner().frame_max = frame_max;
+        self.write_inner().frame_max = std::cmp::max(frame_max, FRAME_MIN_0_9_1);
+    }
+
+    /// Tune settled the frame size: from now on `frame_max`, at least the
+    /// protocol's minimum, is the wire limit for both directions.
+    pub(crate) fn settle_frame_max(&self) {
+        let mut inner = self.write_inner();
+        inner.frame_max = std::cmp::max(inner.frame_max, FRAME_MIN_0_9_1);
+        inner.frame_settled = true;
     }
 
     pub(crate) fn heartbeat(&self) -> Heartbeat {

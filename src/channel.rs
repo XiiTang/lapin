@@ -999,6 +999,7 @@ impl Channel {
         if self.configuration.frame_max() == 0 {
             self.configuration.set_frame_max(FrameSize::MAX);
         }
+        self.configuration.settle_frame_max();
     }
 
     fn connection_process_error(
