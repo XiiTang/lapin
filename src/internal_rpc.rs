@@ -1306,6 +1306,80 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn applied_failure_bypasses_a_full_event_queue_before_native_refusals() {
+        use futures_lite::{StreamExt, future::poll_once};
+
+        let runtime = Runtime::tokio_current();
+        let uri = crate::uri::AMQPUri::default();
+        let status = crate::ConnectionStatus::new(&uri);
+        status.set_state(crate::ConnectionState::Connected);
+        let socket = crate::socket_state::SocketState::default();
+        let frames = Frames::default();
+        let (write, written) = Promise::new("pending write");
+        frames.push_frames(1, vec![AMQPFrame::Heartbeat], written);
+        let (send, received) = std::sync::mpsc::channel();
+        let observed = status.clone();
+        let properties =
+            crate::ConnectionProperties::default().with_connection_error_observer(move |error| {
+                assert!(observed.connected());
+                assert!(matches!(
+                    observed.error().unwrap().kind(),
+                    ErrorKind::IOError(_)
+                ));
+                send.send(error.clone()).unwrap();
+            });
+        let config = crate::Configuration::new(&uri, properties);
+        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+        let secret_update = SecretUpdate::new(
+            status.clone(),
+            runtime.clone(),
+            config.auth_provider.clone(),
+        );
+        let rpc = InternalRPC::new(
+            runtime,
+            heartbeat,
+            secret_update,
+            frames.clone(),
+            socket.handle(),
+            status.clone(),
+        );
+        let events = crate::events::Events::new();
+        events.bind(rpc.handle());
+        let mut listener = Box::pin(events.listener());
+        let channels = Channels::new(
+            config,
+            status.clone(),
+            socket.handle(),
+            rpc.handle(),
+            frames,
+            events.clone(),
+        );
+        for _ in 0..=64 {
+            events.sender().connection_unblocked();
+        }
+        assert!(events.held());
+        assert!(write.try_wait().is_none());
+        let first = ErrorKind::IOError(Arc::new(std::io::Error::from(
+            std::io::ErrorKind::BrokenPipe,
+        )));
+        channels.set_connection_error(first.into());
+        let is_write_failure = |error: &Error| matches!(error.kind(), ErrorKind::IOError(io) if io.kind() == std::io::ErrorKind::BrokenPipe);
+        assert!(is_write_failure(&received.try_recv().unwrap()));
+        assert!(status.errored());
+        assert!(is_write_failure(&write.try_wait().unwrap().unwrap_err()));
+        channels.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+        assert!(received.try_recv().is_err());
+        assert!(is_write_failure(&status.error().unwrap()));
+        for _ in 0..=64 {
+            assert!(matches!(
+                poll_once(listener.next()).await,
+                Some(Some(crate::Event::ConnectionUnblocked))
+            ));
+        }
+        assert!(poll_once(listener.next()).await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_full_internal_rpc_queue_reports_its_command_count() {
         let runtime = Runtime::tokio_current();
         let uri = crate::uri::AMQPUri::default();

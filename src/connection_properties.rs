@@ -6,6 +6,8 @@ use backon::ExponentialBuilder;
 use std::fmt;
 use std::sync::Arc;
 
+pub(crate) type ConnectionErrorObserver = dyn Fn(&crate::Error) + Send + Sync;
+
 /// Configuration for establishing a [`Connection`] to the broker.
 ///
 /// Build one with [`Default::default`] and then chain the `with_*` / `enable_*`
@@ -26,6 +28,7 @@ use std::sync::Arc;
 /// [`Connection`]: crate::Connection
 #[derive(Clone)]
 pub struct ConnectionProperties {
+    pub(crate) connection_error_observer: Option<Arc<ConnectionErrorObserver>>,
     pub(crate) remote_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
     pub(crate) locale: ShortString,
     pub(crate) client_properties: FieldTable,
@@ -40,6 +43,7 @@ pub struct ConnectionProperties {
 impl Default for ConnectionProperties {
     fn default() -> Self {
         Self {
+            connection_error_observer: None,
             remote_close_observer: None,
             locale: "en_US".into(),
             client_properties: FieldTable::default(),
@@ -54,6 +58,25 @@ impl Default for ConnectionProperties {
 }
 
 impl ConnectionProperties {
+    /// Observe the selected connection error before native state and
+    /// pending operations expose it. The observer runs synchronously on
+    /// the native shutdown path and must return without blocking or
+    /// calling back into lapin.
+    ///
+    /// Panics if configured twice.
+    #[must_use]
+    pub fn with_connection_error_observer(
+        mut self,
+        observer: impl Fn(&crate::Error) + Send + Sync + 'static,
+    ) -> Self {
+        assert!(
+            self.connection_error_observer.is_none(),
+            "configure connection error observer once"
+        );
+        self.connection_error_observer = Some(Arc::new(observer));
+        self
+    }
+
     /// Observe actual connection Close methods before native teardown.
     /// Panics if configured twice; the observer is immutable after construction.
     #[must_use]
@@ -174,6 +197,10 @@ impl ConnectionProperties {
 impl fmt::Debug for ConnectionProperties {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionProperties")
+            .field(
+                "connection_error_observer",
+                &self.connection_error_observer.is_some(),
+            )
             .field(
                 "remote_close_observer",
                 &self.remote_close_observer.is_some(),

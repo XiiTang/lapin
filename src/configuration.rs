@@ -1,6 +1,7 @@
 use crate::{
     ConnectionProperties, Error,
     auth::{AuthProvider, DefaultAuthProvider},
+    connection_properties::ConnectionErrorObserver,
     types::{ChannelId, FieldTable, FrameSize, Heartbeat, ShortString},
     uri::AMQPUri,
 };
@@ -16,6 +17,7 @@ use std::{
 ///
 /// [`Connection::configuration`]: crate::Connection::configuration
 pub struct Configuration {
+    pub(crate) connection_error_observer: Option<Arc<ConnectionErrorObserver>>,
     connection_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
     pub(crate) amqp_client_properties: FieldTable,
     pub(crate) amqp_locale: ShortString,
@@ -40,6 +42,7 @@ impl Configuration {
             ..
         } = options;
         Self {
+            connection_error_observer: options.connection_error_observer,
             connection_close_observer: options.remote_close_observer,
             amqp_client_properties: client_properties,
             amqp_locale: locale,
@@ -80,6 +83,7 @@ impl Configuration {
 impl Clone for Configuration {
     fn clone(&self) -> Self {
         Self {
+            connection_error_observer: self.connection_error_observer.clone(),
             connection_close_observer: self.connection_close_observer.clone(),
             amqp_client_properties: self.amqp_client_properties.clone(),
             amqp_locale: self.amqp_locale.clone(),
@@ -94,6 +98,10 @@ impl Clone for Configuration {
 impl fmt::Debug for Configuration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Configuration")
+            .field(
+                "connection_error_observer",
+                &self.connection_error_observer.is_some(),
+            )
             .field("negotiated_config", &self.negotiated_config)
             .field(
                 "connection_close_observer",

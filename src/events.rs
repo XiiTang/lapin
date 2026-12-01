@@ -3,19 +3,11 @@ use flume::{Receiver, Sender};
 use futures_core::Stream;
 use std::{
     pin::Pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
 const EVENT_QUEUE_MESSAGES: usize = 64;
-fn overflow_error() -> Error {
-    crate::ResourceLimit::EventQueueMessages
-        .exceeded(EVENT_QUEUE_MESSAGES, Some(EVENT_QUEUE_MESSAGES as u64 + 1))
-}
-
 #[derive(Clone, Debug)]
 // Wrap in an arc not to tamper with receiver count
 pub(crate) struct Events(Arc<Inner>);
@@ -24,7 +16,6 @@ pub(crate) struct Events(Arc<Inner>);
 struct Inner {
     sender: Sender<Event>,
     receiver: Receiver<Event>,
-    overflow: AtomicBool,
     /// One event that found the queue full. While it is held the I/O loop
     /// reads and parses nothing, so nothing else from the peer arrives;
     /// a dequeue moves it in and wakes the loop.
@@ -68,7 +59,6 @@ impl Events {
         Self(Arc::new(Inner {
             sender,
             receiver,
-            overflow: AtomicBool::new(false),
             held: Mutex::new(None),
             rpc: Mutex::new(None),
             #[cfg(test)]
@@ -134,7 +124,6 @@ impl Events {
         EventStream {
             stream: self.0.receiver.clone().into_stream(),
             inner: self.0.clone(),
-            reported: false,
         }
     }
 }
@@ -144,15 +133,10 @@ pub(crate) struct EventsSender(Arc<Inner>);
 struct EventStream {
     stream: flume::r#async::RecvStream<'static, Event>,
     inner: Arc<Inner>,
-    reported: bool,
 }
 impl Stream for EventStream {
     type Item = Event;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
-        if self.inner.overflow.load(Ordering::Acquire) && !self.reported {
-            self.reported = true;
-            return Poll::Ready(Some(Event::Error(overflow_error())));
-        }
         let next = Pin::new(&mut self.stream).poll_next(cx);
         if let Poll::Ready(Some(_)) = &next {
             self.inner.release_held();
@@ -180,38 +164,23 @@ impl Inner {
             rpc.wake();
         }
     }
-
-    fn overflow(&self) {
-        if !self.overflow.swap(true, Ordering::AcqRel)
-            && let Some(rpc) = &*self.rpc.lock().unwrap_or_else(|e| e.into_inner())
-        {
-            rpc.set_connection_error(overflow_error());
-        }
-    }
 }
 
 impl EventsSender {
     fn send(&self, event: Event) {
-        // Do nothing if we don't have at least one external receiver
-        if self.0.sender.receiver_count() > 1 {
-            // A full queue holds one event behind those queued, and the I/O
-            // loop reads nothing more until it is in. An Error ends the
-            // connection, so it is never held: it overflows as before.
-            // Behind a held event the queue is full: what arrives then comes
-            // from outside the paused loop and overflows, as before.
-            let mut held = self.0.held.lock().unwrap_or_else(|e| e.into_inner());
-            if held.is_none() {
-                match self.0.sender.try_send(event) {
-                    Ok(()) => return,
-                    Err(flume::TrySendError::Full(event)) if !matches!(event, Event::Error(_)) => {
-                        *held = Some(event);
-                        return;
-                    }
-                    Err(_) => {}
-                }
-            }
-            drop(held);
-            self.0.overflow();
+        // Only readers outside Events take notifications.
+        if self.0.sender.receiver_count() <= 1 {
+            return;
+        }
+        let mut held = self.0.held.lock().unwrap_or_else(|e| e.into_inner());
+        // Ordinary events come from the reader, which pauses on a held
+        // event. A terminal notification can arrive independently and is
+        // optional when the retained event prefix has no room.
+        if held.is_none()
+            && let Err(flume::TrySendError::Full(event)) = self.0.sender.try_send(event)
+            && !matches!(event, Event::Error(_))
+        {
+            *held = Some(event);
         }
     }
 
@@ -255,7 +224,8 @@ pub enum Event {
     /// The broker has changed the allowed flow direction.
     /// `true` means publishing is permitted; `false` means it is paused.
     SendFlow(bool),
-    /// An error occurred on the connection.
+    /// An error occurred on the connection. A full queue may omit this
+    /// notification. The selected error is available on ConnectionStatus.
     Error(Error),
 }
 
@@ -263,21 +233,10 @@ pub enum Event {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn a_full_event_queue_holds_one_event_and_overflows_only_an_error() {
+    async fn a_full_event_queue_holds_one_ordinary_event_and_omits_the_error_copy() {
+        use futures_lite::{StreamExt, future::poll_once};
         let events = Events::new();
         let mut listener = Box::pin(events.listener());
-        for _ in 0..=EVENT_QUEUE_MESSAGES {
-            events.sender().connection_unblocked();
-        }
-        assert!(events.held());
-        // The held event is no overflow: the queued ones come first, then it.
-        for _ in 0..=EVENT_QUEUE_MESSAGES {
-            assert!(matches!(
-                futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut listener)).await,
-                Some(Some(Event::ConnectionUnblocked))
-            ));
-        }
-        assert!(!events.held());
         for _ in 0..EVENT_QUEUE_MESSAGES {
             events.sender().connection_unblocked();
         }
@@ -285,24 +244,29 @@ mod tests {
             .sender()
             .error(crate::ErrorKind::MissingHeartbeatError.into());
         assert!(!events.held());
-        let Event::Error(error) =
-            futures_lite::future::poll_once(futures_lite::StreamExt::next(&mut listener))
-                .await
-                .expect("the full queue must report without waiting")
-                .unwrap()
-        else {
-            panic!("overflow must be reported before the retained events");
-        };
-        assert!(
-            matches!(
-                error.kind(),
-                crate::ErrorKind::ResourceLimitExceeded {
-                    limit: crate::ResourceLimit::EventQueueMessages,
-                    maximum: 64,
-                    observed: Some(65),
-                }
-            ),
-            "{error}"
-        );
+        events.sender().send_flow(true);
+        assert!(events.held());
+        events
+            .sender()
+            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        for _ in 0..EVENT_QUEUE_MESSAGES {
+            assert!(matches!(
+                poll_once(listener.next()).await,
+                Some(Some(Event::ConnectionUnblocked))
+            ));
+        }
+        assert!(matches!(
+            poll_once(listener.next()).await,
+            Some(Some(Event::SendFlow(true)))
+        ));
+        assert!(!events.held());
+        assert!(poll_once(listener.next()).await.is_none());
+        events
+            .sender()
+            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        assert!(matches!(
+            poll_once(listener.next()).await,
+            Some(Some(Event::Error(error))) if matches!(error.kind(), crate::ErrorKind::MissingHeartbeatError)
+        ));
     }
 }

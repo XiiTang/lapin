@@ -80,19 +80,6 @@ impl ConnectionStatus {
         std::mem::replace(&mut inner.state, state)
     }
 
-    /// Enters [`ConnectionState::Error`] and, on the transition into it,
-    /// selects `error` as this connection's end unless one is already
-    /// selected, in the same step and before any effect of the error is
-    /// published.
-    pub(crate) fn set_error_state(&self, error: &Error) -> ConnectionState {
-        let mut inner = self.write();
-        let previous = std::mem::replace(&mut inner.state, ConnectionState::Error);
-        if previous != ConnectionState::Error && inner.error.is_none() {
-            inner.error = Some(error.clone());
-        }
-        previous
-    }
-
     /// Selects `error` as this connection's end where it is raised, unless
     /// one is already selected, and returns the selected end. Callers hold
     /// the shutdown guard, which frame dispatch also holds, so no frame is
@@ -104,10 +91,10 @@ impl ConnectionStatus {
     /// The error selected as this connection's end, if any: the first of a
     /// frame rejection, an accepted peer Close, the peer-reply limit
     /// selected while the frame that raised it is dispatched (and applied
-    /// later on the RPC worker), or an error applied when the connection
-    /// entered [`ConnectionState::Error`]. Events report errors in queue
-    /// order and can overflow; this is the error that actually ended the
-    /// connection. Native completions still pending when the end is applied
+    /// later on the RPC worker), or an error applied before the transition
+    /// into [`ConnectionState::Error`]. The selected error is available even
+    /// when a full event queue omits its notification. Native completions
+    /// still pending when the end is applied
     /// are answered with it; a write the socket accepts between selection
     /// and application completes as written. No frame is dispatched once it
     /// is selected.
@@ -326,14 +313,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_first_applied_error_is_recorded_with_the_transition_and_kept() {
+    fn the_selected_error_is_released_on_reconnect() {
         let status = ConnectionStatus::default();
         status.set_state(ConnectionState::Connected);
         assert!(status.error().is_none());
         let first = Error::from(ErrorKind::MissingHeartbeatError);
         let second = Error::from(ErrorKind::ChannelsLimitReached);
-        assert_eq!(status.set_error_state(&first), ConnectionState::Connected);
-        assert_eq!(status.set_error_state(&second), ConnectionState::Error);
+        status.select_end(first);
+        status.set_state(ConnectionState::Error);
         assert!(matches!(
             status.error().unwrap().kind(),
             ErrorKind::MissingHeartbeatError
@@ -342,7 +329,7 @@ mod tests {
         // A new generation records its own first error.
         status.set_reconnecting();
         assert!(status.error().is_none());
-        status.set_error_state(&second);
+        status.select_end(second);
         assert!(matches!(
             status.error().unwrap().kind(),
             ErrorKind::ChannelsLimitReached

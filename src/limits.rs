@@ -21,8 +21,6 @@ pub enum ResourceLimit {
     RetainedBytes,
     /// Number of retained deliveries, including empty messages.
     RetainedMessages,
-    /// Number of pending connection events.
-    EventQueueMessages,
     /// Number of pending internal RPC commands.
     InternalRpcQueueMessages,
 }

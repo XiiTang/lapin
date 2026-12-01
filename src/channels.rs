@@ -268,11 +268,17 @@ impl Channels {
     }
 
     fn apply_connection_error(&self, error: Error) {
-        let error = self.selected(error);
-        // Do nothing if we were already in error
-        if let ConnectionState::Error = self.connection_status.set_error_state(&error) {
+        if self.connection_status.errored() {
             return;
         }
+        let error = self.connection_status.select_end(self.selected(error));
+        // The caller holds the shutdown guard. The observer sees the
+        // selected error without the state lock, before Error or any
+        // rejected native operation can report the transition.
+        if let Some(observe) = &self.configuration.connection_error_observer {
+            observe(&error);
+        }
+        self.connection_status.set_state(ConnectionState::Error);
 
         error!(%error, "Connection error");
         if let Some(resolver) = self.frames.connection_resolver(0) {

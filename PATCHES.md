@@ -1941,3 +1941,37 @@ Upstream's tag-based Cancel resolves through the actual CancelOk (or its
 explicit no-wait mode), while its broker Cancel deregisters separately.
 The tag-reuse regression also retires the replacement by peer Cancel and
 checks that a later managed call reports retirement without sending a frame.
+
+## Publish the applied connection failure independently of events (Boundless #1081)
+
+At `e3598b7d` applying the physical error could submit an extra
+`EventQueueMessages` failure and publish it ahead of ordinary queued events.
+More importantly, an owner waiting to append an ordinary event had no way to
+learn the original error until it could read from the native event lane.
+Upstream lapin v4.13.0 broadcasts connection errors through an unbounded event
+queue and a pending broadcast deque. It does not make a full listener queue
+an independent connection error.
+
+`Channels::apply_connection_error` now selects or reuses the first error
+under the existing shutdown guard and offers it to the observer installed by
+`ConnectionProperties::with_connection_error_observer`. The state lock is
+released before the callback, and the callback runs before the Error state
+and pending operation failures are visible. Existing frame rejection and
+broker Close selection stay in place. The callback performs no native writes.
+
+The ordinary native event queue still holds 64 events and one waiting event.
+A terminal error may be copied to the event stream when there is room. There
+is no synthetic event-queue error or extra RPC submission if that copy cannot
+fit. The selected error remains available through `ConnectionStatus::error`.
+
+Regression coverage lives in
+`internal_rpc::tests::applied_failure_bypasses_a_full_event_queue_before_native_refusals`
+and `events::tests::a_full_event_queue_holds_one_ordinary_event_and_omits_the_error_copy`.
+They cover the selected broken-pipe error, outstanding native write, once-only
+notification, and ordered native queue prefix.
+
+On Windows x86_64, pinned nextest ran the library and the supplied-driver,
+connection-close, remote-close-observer and connection-retry integrations:
+145 passed. The workspace check later reached Windows' plain-text checkout
+of three symlinked example tests. The nextest selection above had already
+completed with exit 0.
