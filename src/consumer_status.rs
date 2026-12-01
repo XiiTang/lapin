@@ -47,9 +47,13 @@ pub(crate) enum ConsumerState {
     ActiveWithDelegate,
     Canceling,
     Canceled,
+    CanceledByPeer,
 }
 
 impl ConsumerState {
+    pub(crate) fn is_canceled(self) -> bool {
+        matches!(self, Self::Canceled | Self::CanceledByPeer)
+    }
     pub(crate) fn is_active(self) -> bool {
         matches!(
             self,
@@ -81,14 +85,20 @@ impl ConsumerStatusInner {
     }
 
     pub(crate) fn start_cancel(&mut self) {
-        if self.state != ConsumerState::Canceled {
+        if !self.state.is_canceled() {
             self.state = ConsumerState::Canceling;
             self.delegate = None;
         }
     }
 
-    pub(crate) fn cancel(&mut self) {
-        self.state = ConsumerState::Canceled;
+    pub(crate) fn cancel(&mut self, by_peer: bool) {
+        if !self.state.is_canceled() {
+            self.state = if by_peer {
+                ConsumerState::CanceledByPeer
+            } else {
+                ConsumerState::Canceled
+            };
+        }
         self.delegate = None;
     }
 }

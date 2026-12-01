@@ -909,11 +909,18 @@ impl Channel {
         self.do_basic_cancel_completion(tag, options, target)
     }
 
-    /// Cancel the original consumer once or observe its existing exchange.
-    /// The caller holds its protocol operation turn through this completion.
-    pub fn cancel_consumer_completion(&self, consumer: &Consumer) -> Result<crate::Completion<()>> {
+    /// Cancel or join the exact registration under the caller's operation turn.
+    /// A synchronous `Ok(None)` means the peer already retired it. `Ok(Some(()))`
+    /// settles an admitted exchange. The return value says whether an exchange
+    /// was admitted or joined.
+    pub fn observe_consumer_cancel(
+        &self,
+        consumer: &Consumer,
+        observer: impl FnOnce(Result<Option<()>>, Option<Error>) + Send + 'static,
+    ) -> bool {
         if !self.status.connected() {
-            return Err(self.status.state_error("basic.cancel"));
+            observer(Err(self.status.state_error("basic.cancel")), None);
+            return false;
         }
         let exchange = self.consumers.cancel_exact(consumer, |target, exchange| {
             target.start_cancel();
@@ -927,19 +934,33 @@ impl Channel {
                 },
                 move |result, implied| exchange.finish(result, implied),
             );
-        })?;
-        let Some(exchange) = exchange else {
-            return Ok(Promise::new_with_data("basic.cancel retired", Ok(())));
-        };
-        let (joined, resolver) = Promise::new_observed("basic.cancel joined");
-        self.internal_rpc.spawn_infallible(async move {
-            let (result, implied) = exchange.wait().await;
-            match implied {
-                Some(cause) => resolver.settle_cancel(cause),
-                None => resolver.complete(result),
-            }
         });
-        Ok(joined)
+        let exchange = match exchange {
+            Ok(Some(exchange)) => exchange,
+            Ok(None) => {
+                observer(Ok(None), None);
+                return false;
+            }
+            Err(error) => {
+                observer(Err(error), None);
+                return false;
+            }
+        };
+        crate::observe_claimed_dispatch(
+            || {
+                let (joined, resolver) = Promise::new_observed("basic.cancel joined");
+                self.internal_rpc.spawn_infallible(async move {
+                    let (result, implied) = exchange.wait().await;
+                    match implied {
+                        Some(cause) => resolver.settle_cancel(cause),
+                        None => resolver.complete(result),
+                    }
+                });
+                Ok(joined)
+            },
+            move |result, implied| observer(result.map(Some), implied),
+        );
+        true
     }
 
     fn acknowledgement_error(

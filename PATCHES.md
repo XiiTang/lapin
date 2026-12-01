@@ -1932,3 +1932,12 @@ content sequence. Their discarded bodies need no retained slots. The
 `receive_pause_tests` regressions check a held header whose native slots
 belong to another consumer, and a crossing Cancel with tag reuse and two
 observers of the same exchange.
+
+The managed observer also distinguishes a peer retirement before Cancel
+admission from settlement of an admitted Cancel. The consumer keeps its
+peer-retirement origin after deregistration. The registry checks for an
+existing exchange first so a crossing peer Cancel never settles its reply.
+Upstream's tag-based Cancel resolves through the actual CancelOk (or its
+explicit no-wait mode), while its broker Cancel deregisters separately.
+The tag-reuse regression also retires the replacement by peer Cancel and
+checks that a later managed call reports retirement without sending a frame.

@@ -19,6 +19,20 @@ async fn ends<T>(future: impl Future<Output = T>) -> T {
         .await
         .expect("owned peer stalled")
 }
+
+fn cancel(
+    channel: &crate::Channel,
+    consumer: &crate::Consumer,
+) -> (
+    bool,
+    tokio::sync::oneshot::Receiver<crate::Result<Option<()>>>,
+) {
+    let (answer, receipt) = tokio::sync::oneshot::channel();
+    let issued = channel.observe_consumer_cancel(consumer, move |result, _| {
+        let _ = answer.send(result);
+    });
+    (issued, receipt)
+}
 /// Waits for a state the connection reaches on its I/O thread.
 async fn until(state: impl Fn() -> bool) {
     ends(async {
@@ -612,9 +626,9 @@ async fn abandonment_resumes_a_held_header_without_releasing_a_reservation() {
     })
     .await;
     abandoned.abandon_deliveries();
-    ends(channel.cancel_consumer_completion(&abandoned).unwrap())
-        .await
-        .unwrap();
+    let (issued, receipt) = cancel(&channel, &abandoned);
+    assert!(issued);
+    assert_eq!(ends(receipt).await.unwrap().unwrap(), Some(()));
     assert!(abandoned.is_retired());
     assert_eq!(held.data, [1]);
     ends(connection.close(200, "done".into())).await.unwrap();
@@ -625,6 +639,8 @@ async fn abandonment_resumes_a_held_header_without_releasing_a_reservation() {
 async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let (delivered, retire) = tokio::sync::oneshot::channel();
+    let (replacement_cancel_ack, acknowledgement) = tokio::sync::oneshot::channel();
     let peer = tokio::spawn(async move {
         let mut stream = established(listener).await;
         open_channel(&mut stream).await;
@@ -679,7 +695,22 @@ async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
             })),
         )
         .await;
-        delivery(&mut stream, old, 7).await;
+        delivery(&mut stream, old.clone(), 7).await;
+        retire.await.unwrap();
+        send(
+            &mut stream,
+            1,
+            AMQPClass::Basic(basic::AMQPMethod::Cancel(basic::Cancel {
+                consumer_tag: old.clone(),
+                nowait: false,
+            })),
+        )
+        .await;
+        assert!(matches!(read(&mut stream).await,
+            AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::CancelOk(ok)))
+            if ok.consumer_tag == old
+        ));
+        replacement_cancel_ack.send(()).unwrap();
         close(&mut stream).await;
     });
     let connection = connect(address, None).await;
@@ -692,8 +723,10 @@ async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
     ))
     .await
     .unwrap();
-    let first = channel.cancel_consumer_completion(&old).unwrap();
-    let joined = channel.cancel_consumer_completion(&old).unwrap();
+    let (issued, first) = cancel(&channel, &old);
+    assert!(issued);
+    let (issued, joined) = cancel(&channel, &old);
+    assert!(issued);
     ends(old.retired()).await;
     let mut replacement = ends(channel.basic_consume(
         "q".into(),
@@ -703,14 +736,20 @@ async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
     ))
     .await
     .unwrap();
-    ends(first).await.unwrap();
-    ends(joined).await.unwrap();
-    ends(channel.cancel_consumer_completion(&old).unwrap())
-        .await
-        .unwrap();
+    assert_eq!(ends(first).await.unwrap().unwrap(), Some(()));
+    assert_eq!(ends(joined).await.unwrap().unwrap(), Some(()));
+    let (issued, already_joined) = cancel(&channel, &old);
+    assert!(issued);
+    assert_eq!(ends(already_joined).await.unwrap().unwrap(), Some(()));
     let message = ends(replacement.next()).await.unwrap().unwrap();
     assert_eq!(message.data, [7]);
     assert!(!replacement.is_retired());
+    delivered.send(()).unwrap();
+    ends(replacement.retired()).await;
+    let (issued, retired) = cancel(&channel, &replacement);
+    assert!(!issued);
+    assert_eq!(ends(retired).await.unwrap().unwrap(), None);
+    ends(acknowledgement).await.unwrap();
     ends(connection.close(200, "done".into())).await.unwrap();
     ends(peer).await.unwrap();
 }

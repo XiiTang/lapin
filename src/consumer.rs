@@ -261,7 +261,14 @@ impl Consumer {
     /// Whether this original registration has been retired.
     #[must_use]
     pub fn is_retired(&self) -> bool {
-        self.status.state() == ConsumerState::Canceled
+        self.status.state().is_canceled()
+    }
+
+    /// The peer retired this registration before a managed local Cancel was admitted.
+    #[must_use]
+    pub fn retired_before_cancel(&self) -> bool {
+        let inner = self.lock_inner();
+        self.status.state() == ConsumerState::CanceledByPeer && inner.cancel_exchange.is_none()
     }
 
     /// Observe retirement independently of reading deliveries or sending Cancel.
@@ -316,11 +323,19 @@ impl Consumer {
     }
 
     pub(crate) fn cancel(&self) {
+        self.cancel_with_origin(false);
+    }
+
+    pub(crate) fn cancel_by_peer(&self) {
+        self.cancel_with_origin(true);
+    }
+
+    fn cancel_with_origin(&self, by_peer: bool) {
         trace!(consumer_tag=%self.consumer_tag, "cancel");
         let delegate = {
             let mut status = self.status.write();
             let delegate = status.delegate();
-            status.cancel();
+            status.cancel(by_peer);
             delegate
         };
         self.dispatch(Ok(None), "failed to send cancel to consumer", delegate);

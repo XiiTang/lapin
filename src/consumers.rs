@@ -53,7 +53,7 @@ impl Consumers {
     {
         let mut entries = self.write();
         if let Some(registered) = entries.get(consumer_tag) {
-            registered.consumer.cancel();
+            registered.consumer.cancel_by_peer();
             entries.remove(consumer_tag);
         }
     }
@@ -73,7 +73,7 @@ impl Consumers {
         if let Some(exchange) = consumer.cancel_exchange() {
             return Ok(Some(exchange));
         }
-        if consumer.is_retired() {
+        if consumer.retired_before_cancel() {
             return Ok(None);
         }
         let entry = entries
