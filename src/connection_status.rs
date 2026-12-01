@@ -102,12 +102,15 @@ impl ConnectionStatus {
     }
 
     /// The error selected as this connection's end, if any: the first of a
-    /// frame rejection, an accepted peer Close, a limit lapin applied where
-    /// the frame that raised it was dispatched, or an error applied when
-    /// the connection entered [`ConnectionState::Error`]. Events report
-    /// errors in queue order and can overflow; this is the error that
-    /// actually ended the connection, and the one every waiter is answered
-    /// with. No frame is dispatched once it is selected.
+    /// frame rejection, an accepted peer Close, the peer-reply limit
+    /// selected while the frame that raised it is dispatched (and applied
+    /// later on the RPC worker), or an error applied when the connection
+    /// entered [`ConnectionState::Error`]. Events report errors in queue
+    /// order and can overflow; this is the error that actually ended the
+    /// connection. Native completions still pending when the end is applied
+    /// are answered with it; a write the socket accepts between selection
+    /// and application completes as written. No frame is dispatched once it
+    /// is selected.
     #[must_use]
     pub fn error(&self) -> Option<Error> {
         self.read().error.clone()
