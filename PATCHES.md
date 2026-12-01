@@ -1751,7 +1751,7 @@ instead of the error that ended the connection.
 
 **Check point.** `ConnectionStatus::error()` is the connection's selected
 end, recorded before the error event is published; [One selected end
-answers every waiter](#one-selected-end-answers-every-waiter-review-r1-and-r2)
+answers every pending waiter](#one-selected-end-answers-every-pending-waiter-review-r1-and-r2)
 lists where it is selected and who reads it. A new connection attempt or
 reconnect clears it.
 
@@ -1790,7 +1790,7 @@ with the raw `frame_max`. amqplib (`lib/connection.js`) and amqp091-go
 send the negotiated value; RabbitMQ's reader accepts frames up to 4,096
 (plus its framing tolerance) before Tune.
 
-### One selected end answers every waiter (review r1 and r2)
+### One selected end answers every pending waiter (review r1 and r2)
 
 **Reason.** lapin answered a connection's waiters with whichever error each
 path held: `critical_error` passed its own transport or state error to the
@@ -1810,7 +1810,8 @@ at `InternalRPCHandle::spawn_peer_reply` (whose callers are all received-frame
 handlers), and any other error when `set_error_state` enters Error.
 `Channels::handle_frame` dispatches no frame once an end is selected
 (after its existing rejection branch), so no later peer Close reaches its
-observer. Every waiter is answered with the selected end:
+observer. Every waiter still pending when the end is applied is answered
+with the selected end:
 `Channels::apply_connection_error` (handshake, pending replies, event,
 channels, consumers and confirmations), `set_connection_closed`,
 `init_connection_shutdown`, `IoLoop::critical_error` (handshake resolver,
@@ -1819,6 +1820,16 @@ re-attaching a later Close) and every `Err` the I/O thread returns to
 `ConnectionDriver::join`, the half-close and retry-exhaustion exits included.
 A loop that stops because another thread applied the error returns `Ok(())`,
 as upstream. A refused rejection answers with the selected end.
+
+**Not guaranteed.** Some errors are selected where they are raised and applied
+later: the peer-reply limit is selected during frame dispatch and applied on
+the RPC worker. Between selection and application the connection is still
+Connected, and a write the socket accepts in that interval completes as
+written: its receipt resolves successfully rather than with the selected end.
+Without publisher confirms a written publication therefore says only that its
+frames were handed to the connection. amqp091-go and the RabbitMQ Java client
+also complete writes already past their check once they decide the connection
+is dead; confirms are the protocol's outcome signal.
 
 **What upstream does.** v4.11.0 keeps no selected end: each path answers
 with the error it received, applies a raised limit only on the worker, and
