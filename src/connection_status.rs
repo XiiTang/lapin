@@ -34,9 +34,12 @@ impl ConnectionStatus {
         self.0.shutdown.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Selects a frame rejection as this connection's end, unless one is
+    /// already selected or the connection is over.
     pub(crate) fn admit_rejection(&self, error: Error) -> bool {
         let mut inner = self.write();
         if inner.rejection.is_some()
+            || inner.error.is_some()
             || matches!(
                 inner.state,
                 ConnectionState::Closed | ConnectionState::Error
@@ -44,6 +47,7 @@ impl ConnectionStatus {
         {
             return false;
         }
+        inner.error = Some(error.clone());
         inner.rejection = Some(error);
         true
     }
@@ -77,8 +81,9 @@ impl ConnectionStatus {
     }
 
     /// Enters [`ConnectionState::Error`] and, on the transition into it,
-    /// records `error` as this connection's first applied error, in the same
-    /// step and before any effect of the error is published.
+    /// selects `error` as this connection's end unless one is already
+    /// selected, in the same step and before any effect of the error is
+    /// published.
     pub(crate) fn set_error_state(&self, error: &Error) -> ConnectionState {
         let mut inner = self.write();
         let previous = std::mem::replace(&mut inner.state, ConnectionState::Error);
@@ -88,9 +93,21 @@ impl ConnectionStatus {
         previous
     }
 
-    /// The first error this connection applied when it entered
-    /// [`ConnectionState::Error`], if it has. Events report errors in queue
-    /// order and can overflow; this is the error that actually ended it.
+    /// Selects `error` as this connection's end where it is raised, unless
+    /// one is already selected, and returns the selected end. Callers hold
+    /// the shutdown guard, which frame dispatch also holds, so no frame is
+    /// dispatched between a selection and the dispatch check that follows.
+    pub(crate) fn select_end(&self, error: Error) -> Error {
+        self.write().error.get_or_insert(error).clone()
+    }
+
+    /// The error selected as this connection's end, if any: the first of a
+    /// frame rejection, an accepted peer Close, a limit lapin applied where
+    /// the frame that raised it was dispatched, or an error applied when
+    /// the connection entered [`ConnectionState::Error`]. Events report
+    /// errors in queue order and can overflow; this is the error that
+    /// actually ended the connection, and the one every waiter is answered
+    /// with. No frame is dispatched once it is selected.
     #[must_use]
     pub fn error(&self) -> Option<Error> {
         self.read().error.clone()

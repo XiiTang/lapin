@@ -678,7 +678,7 @@ impl Channel {
             body_size: payload.len() as PayloadSize,
             properties,
         };
-        let frame_max = self.configuration.frame_max();
+        let frame_max = self.configuration.frame_ceiling();
         let mut frames = vec![
             AMQPFrame::Method(self.id, method),
             AMQPFrame::Header(self.id, header),
@@ -737,7 +737,8 @@ impl Channel {
         method_id: Identifier,
     ) -> Result<()> {
         if !self.connection_status.admit_rejection(error.clone()) {
-            return Err(self.connection_status.rejection().unwrap_or(error));
+            // A selected end, a rejection included, answers in its place.
+            return Err(self.connection_status.error().unwrap_or(error));
         }
         let handshake = self.connection_status.defer_handshake_close(error.clone());
         self.internal_rpc.reject_frame(
@@ -999,7 +1000,6 @@ impl Channel {
         if self.configuration.frame_max() == 0 {
             self.configuration.set_frame_max(FrameSize::MAX);
         }
-        self.configuration.settle_frame_max();
     }
 
     fn connection_process_error(
@@ -1263,7 +1263,11 @@ impl Channel {
                 info!(channel=%self.id, "Connection closed");
                 ErrorKind::InvalidConnectionState(ConnectionState::Closed).into()
             });
-        let error = error.with_remote_close(Some(close));
+        // Dispatch holds the shutdown guard and found no end selected: the
+        // accepted Close is this connection's end.
+        let error = self
+            .connection_status
+            .select_end(error.with_remote_close(Some(close)));
         let handshake = self.connection_status.defer_handshake_close(error.clone());
         if self.recovery_config.can_recover(&error) {
             self.internal_rpc.init_connection_recovery(error.clone());

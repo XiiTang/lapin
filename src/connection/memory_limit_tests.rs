@@ -89,14 +89,9 @@ async fn start(stream: &mut TcpStream) {
     )
     .await;
 }
-/// Start, Tune with `frame_max` and `heartbeat`, and the client's TuneOk and
-/// Open, with OpenOk left to the caller.
-async fn tuned(listener: TcpListener, frame_max: u32, heartbeat: u16) -> TcpStream {
-    tuned_to(listener, frame_max, heartbeat, frame_max).await
-}
-/// [`tuned`] with the peer offering `frame_max` and the client's TuneOk
-/// agreeing on `agreed`.
-async fn tuned_to(listener: TcpListener, frame_max: u32, heartbeat: u16, agreed: u32) -> TcpStream {
+/// Start, Tune offering `frame_max` and `heartbeat`, and the client's TuneOk,
+/// which agrees on `agreed`, and Open, with OpenOk left to the caller.
+async fn tuned(listener: TcpListener, frame_max: u32, heartbeat: u16, agreed: u32) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
     start(&mut stream).await;
     assert!(matches!(
@@ -134,7 +129,7 @@ async fn established_to(
     heartbeat: u16,
     agreed: u32,
 ) -> TcpStream {
-    let mut stream = tuned_to(listener, frame_max, heartbeat, agreed).await;
+    let mut stream = tuned(listener, frame_max, heartbeat, agreed).await;
     send(
         &mut stream,
         0,
@@ -321,7 +316,7 @@ async fn a_lower_tune_offer_governs_before_open_ok() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let peer = tokio::spawn(async move {
-            let mut stream = tuned_to(listener, offer, 0, agreed).await;
+            let mut stream = tuned(listener, offer, 0, agreed).await;
             stream
                 .write_all(&oversized_prefix(agreed + 1))
                 .await
@@ -337,6 +332,29 @@ async fn a_lower_tune_offer_governs_before_open_ok() {
 
 /// Bodies larger than any buffer fragment and reassemble both ways; each
 /// buffer grows only to the largest whole frame it carried.
+/// Before Tune an incoming frame is held to the same max(4096, proposal):
+/// a frame prefix one byte over it, in place of Start, fails the handshake.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_incoming_frame_over_a_low_proposal_is_refused_before_tune() {
+    for (query, ceiling) in [("", 4096u32), ("?frame_max=4096", 4096)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0; 8];
+            stream.read_exact(&mut header).await.unwrap();
+            stream
+                .write_all(&oversized_prefix(ceiling + 1))
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            let _ = stream.read_to_end(&mut rest).await;
+        });
+        let error = connect(address, query).await.unwrap_err();
+        assert_frame_too_large(&error, u64::from(ceiling), u64::from(ceiling) + 1);
+        ends(peer).await.unwrap();
+    }
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bodies_fragment_and_reassemble_across_smaller_buffers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -579,6 +597,18 @@ async fn outbound_refusals(offer: u32, query: &str, agreed: u32) {
 /// handshake locally and is never written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_start_ok_over_the_pre_tune_ceiling_fails_the_handshake_locally() {
+    // Before Tune the ceiling is max(4096, proposal): the protocol minimum
+    // when omitted or lower, the proposal when higher.
+    for (query, ceiling) in [
+        ("", 4096u64),
+        ("?frame_max=4096", 4096),
+        ("?frame_max=1024", 4096),
+        ("?frame_max=131072", 131_072),
+    ] {
+        start_ok_refused(query, ceiling).await;
+    }
+}
+async fn start_ok_refused(query: &str, ceiling: u64) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (refused, checked) = tokio::sync::oneshot::channel::<()>();
@@ -600,9 +630,11 @@ async fn a_start_ok_over_the_pre_tune_ceiling_fails_the_handshake_locally() {
         }
         rest
     });
-    let password = "p".repeat(10_000);
+    // A Start-Ok just over the ceiling: at 4096 it is still below the 8192
+    // initial buffer and amq-protocol's own minimum.
+    let password = "p".repeat(ceiling as usize);
     let error = ends(Connection::connect_with_runtime(
-        &format!("amqp://user:{password}@{address}/%2f"),
+        &format!("amqp://user:{password}@{address}/%2f{query}"),
         ConnectionProperties::default().configure_backoff(|b| b.with_max_times(0)),
         Runtime::tokio_current(),
     ))
@@ -610,8 +642,8 @@ async fn a_start_ok_over_the_pre_tune_ceiling_fails_the_handshake_locally() {
     .unwrap_err();
     assert!(
         matches!(error.kind(), ErrorKind::OutboundLimitExceeded {
-            limit: OutboundLimit::FrameBytes, maximum: 8192, observed,
-        } if *observed > 10_000),
+            limit: OutboundLimit::FrameBytes, maximum, observed,
+        } if *maximum == ceiling && *observed > ceiling && *observed < ceiling + 2048),
         "{error}"
     );
     refused.send(()).unwrap();
@@ -908,5 +940,224 @@ async fn one_heartbeat_waits_while_writes_are_blocked() {
         .unwrap();
     ends(again).await.unwrap();
     ends(connection.close(200, "done".into())).await.unwrap();
+    ends(peer).await.unwrap();
+}
+
+/// A Connection.Close read behind the 257th outstanding peer reply is not
+/// dispatched: the limit, selected where its frame was handled, is the
+/// connection's end, and the Close observer is never asked.
+#[tokio::test(flavor = "current_thread")]
+async fn a_close_read_behind_the_reply_limit_is_not_dispatched() {
+    struct Count(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl crate::RemoteCloseObserver for Count {
+        fn received(
+            &self,
+            _: &crate::RemoteClose,
+            _: bool,
+        ) -> Option<Box<dyn std::error::Error + Send + Sync>> {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut stream = established(listener, 8192, 0).await;
+        open_channel(&mut stream, 1).await;
+        // One write: the Close is already read when the limit is reached.
+        let mut burst = encode(&AMQPFrame::Method(
+            0,
+            AMQPClass::Connection(connection::AMQPMethod::Blocked(connection::Blocked {
+                reason: "test".into(),
+            })),
+        ));
+        for n in 0..257 {
+            burst.extend(encode(&AMQPFrame::Method(
+                1,
+                AMQPClass::Basic(basic::AMQPMethod::Cancel(basic::Cancel {
+                    consumer_tag: format!("t{n}").into(),
+                    nowait: false,
+                })),
+            )));
+        }
+        burst.extend(encode(&AMQPFrame::Method(
+            0,
+            AMQPClass::Connection(connection::AMQPMethod::Close(connection::Close {
+                reply_code: 320,
+                reply_text: "shutdown".into(),
+                class_id: 0,
+                method_id: 0,
+            })),
+        )));
+        stream.write_all(&burst).await.unwrap();
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+    });
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let connection = ends(Connection::connect_with_runtime(
+        &format!("amqp://{address}/%2f"),
+        ConnectionProperties::default()
+            .configure_backoff(|b| b.with_max_times(0))
+            .with_remote_close_observer(std::sync::Arc::new(Count(calls.clone()))),
+        Runtime::tokio_current(),
+    ))
+    .await
+    .unwrap();
+    let _channel = ends(connection.create_channel()).await.unwrap();
+    until(|| connection.status().errored()).await;
+    let error = connection.status().error().unwrap();
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::ResourceLimitExceeded {
+                limit: ResourceLimit::InternalRpcQueueMessages,
+                maximum: 256,
+                observed: Some(257),
+            }
+        ),
+        "{error}"
+    );
+    assert!(error.remote_close().is_none(), "{error}");
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+    drop(connection);
+    ends(peer).await.unwrap();
+}
+
+/// A transport whose writes can be held, then failed.
+#[derive(Default)]
+struct WriteHold {
+    held: std::sync::atomic::AtomicBool,
+    failing: std::sync::atomic::AtomicBool,
+    attempted: std::sync::atomic::AtomicBool,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+impl WriteHold {
+    fn fail(&self) {
+        self.failing.store(true, Ordering::Release);
+        self.held.store(false, Ordering::Release);
+        if let Some(waker) = self.waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+}
+struct Held {
+    inner: TcpStream,
+    hold: std::sync::Arc<WriteHold>,
+}
+impl futures_io::AsyncRead for Held {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut read = tokio::io::ReadBuf::new(buf);
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.inner), cx, &mut read)
+            .map_ok(|()| read.filled().len())
+    }
+}
+impl futures_io::AsyncWrite for Held {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.hold.failing.load(Ordering::Acquire) {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
+        if self.hold.held.load(Ordering::Acquire) {
+            *self.hold.waker.lock().unwrap() = Some(cx.waker().clone());
+            self.hold.attempted.store(true, Ordering::Release);
+            return std::task::Poll::Pending;
+        }
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.inner), cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.inner), cx)
+    }
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.inner), cx)
+    }
+}
+
+/// A publication whose frames wait serialized in a held transport while
+/// the peer-reply limit ends the connection is answered with that limit,
+/// the connection's selected end, when the transport then fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_serialized_write_is_answered_with_the_selected_end() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (go, going) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut stream = established(listener, 8192, 0).await;
+        open_channel(&mut stream, 1).await;
+        going.await.unwrap();
+        // The CancelOk replies wait behind the held publication.
+        for n in 0..257 {
+            send(
+                &mut stream,
+                1,
+                AMQPClass::Basic(basic::AMQPMethod::Cancel(basic::Cancel {
+                    consumer_tag: format!("t{n}").into(),
+                    nowait: false,
+                })),
+            )
+            .await;
+        }
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest).await;
+    });
+    let hold = std::sync::Arc::new(WriteHold::default());
+    let transport = hold.clone();
+    let connection = ends(Connection::connector(
+        format!("amqp://{address}/%2f").parse().unwrap(),
+        Runtime::tokio_current(),
+        async move |_: crate::uri::AMQPUri, _| {
+            Ok(Held {
+                inner: TcpStream::connect(address).await?,
+                hold: transport.clone(),
+            })
+        },
+        ConnectionProperties::default().configure_backoff(|b| b.with_max_times(0)),
+    ))
+    .await
+    .unwrap();
+    let channel = ends(connection.create_channel()).await.unwrap();
+    hold.held.store(true, Ordering::Release);
+    let publication = tokio::spawn(async move {
+        channel
+            .basic_publish(
+                "".into(),
+                "q".into(),
+                BasicPublishOptions::default(),
+                b"x",
+                BasicProperties::default(),
+            )
+            .await
+    });
+    until(|| hold.attempted.load(Ordering::Acquire)).await;
+    go.send(()).unwrap();
+    until(|| connection.status().errored()).await;
+    hold.fail();
+    let Err(error) = ends(publication).await.unwrap() else {
+        panic!("the held publication was written")
+    };
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::ResourceLimitExceeded {
+                limit: ResourceLimit::InternalRpcQueueMessages,
+                maximum: 256,
+                observed: Some(257),
+            }
+        ),
+        "{error}"
+    );
+    drop(connection);
     ends(peer).await.unwrap();
 }

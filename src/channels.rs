@@ -237,7 +237,7 @@ impl Channels {
             self.apply_connection_error(error);
             return;
         }
-        let error = self.connection_status.retain_remote_close(error);
+        let error = self.selected(error);
         self.frames.clear_all_expected_replies(error.clone());
         self.connection_status.set_state(ConnectionState::Closed);
         for channel in self.read().channels.values() {
@@ -258,8 +258,17 @@ impl Channels {
         self.apply_connection_error(self.connection_status.rejection().unwrap_or(error));
     }
 
+    /// The connection's selected end, or `error` with its received Close
+    /// when none is selected yet.
+    fn selected(&self, error: Error) -> Error {
+        match self.connection_status.error() {
+            Some(selected) => selected,
+            None => self.connection_status.retain_remote_close(error),
+        }
+    }
+
     fn apply_connection_error(&self, error: Error) {
-        let error = self.connection_status.retain_remote_close(error);
+        let error = self.selected(error);
         // Do nothing if we were already in error
         if let ConnectionState::Error = self.connection_status.set_error_state(&error) {
             return;
@@ -336,6 +345,11 @@ impl Channels {
                 self.apply_connection_error(error.clone());
                 return Err(error);
             }
+            return Ok(());
+        }
+        if self.connection_status.error().is_some() {
+            // The connection's end is selected: a frame read behind it,
+            // a peer Close included, describes nothing that still happens.
             return Ok(());
         }
         if let AMQPFrame::Method(id, AMQPClass::Basic(method)) = &f {
@@ -454,7 +468,7 @@ impl Channels {
             self.apply_connection_error(error);
             return;
         }
-        let error = self.connection_status.retain_remote_close(error);
+        let error = self.selected(error);
         self.frames.drop_pending(error, &self.internal_rpc);
     }
 

@@ -1651,9 +1651,8 @@ defines as 8,192 bytes.
 `IoLoop::can_read` (the one place that decides whether to read) grows a full
 receive buffer whose next frame prefix advertises more than its capacity to
 exactly that frame, and only when the prefix is within the frame ceiling
-`NegotiatedConfig::frame_ceiling` = `max(FRAME_MIN_SIZE, frame_max)`: the proposal before
-Tune and the negotiated value from Tune on, so a lower offer governs before
-OpenOk. A prefix above it is refused by `parse` with `FrameTooLarge`, as
+`NegotiatedConfig::frame_ceiling` (see [The frame ceiling](#the-frame-ceiling-review-r1-and-r2)).
+The 8,192-byte starting size is an allocation choice, not a limit. A prefix above it is refused by `parse` with `FrameTooLarge`, as
 before, and never grows anything. `IoLoop::serialize` grows an empty send
 buffer to exactly the next frame's encoded size (`frame_size::frame_bytes`,
 measured without allocating it). `Buffer::grow` reserves exactly, linearizes
@@ -1686,7 +1685,7 @@ books a publication itself; `basic_publish_completion` and
 refused publication registers no confirmation and takes no delivery tag. The
 three completions with a start hook (Connection.Close-Ok, Channel.Close,
 Basic.Cancel) run it after the hook; their frames are bounded by short strings
-far below the 8,192 floor, so their admission cannot refuse. A refusal ends
+far below the 4,096 minimum ceiling, so their admission cannot refuse. A refusal ends
 nothing: no expected reply, no dispatch observer, no channel or connection
 error. `OutboundLimitExceeded` is not recoverable.
 
@@ -1750,61 +1749,80 @@ is full, `EventStream` reports `EventQueueMessages` first (Boundless #1081),
 so an embedder booking the first error event would report the overflow
 instead of the error that ended the connection.
 
-**Check point.** `Channels::apply_connection_error` enters Error through
-`ConnectionStatus::set_error_state`, which records the error in the same step
-as the transition, first one only, under the shutdown guard and before the
-error event is published. `ConnectionStatus::error()` reads it. A new
-connection attempt or reconnect clears it.
+**Check point.** `ConnectionStatus::error()` is the connection's selected
+end, recorded before the error event is published; [One selected end
+answers every waiter](#one-selected-end-answers-every-waiter-review-r1-and-r2)
+lists where it is selected and who reads it. A new connection attempt or
+reconnect clears it.
 
 **What upstream does.** No record; the event and the state transition are
 otherwise unchanged.
 
-### The agreed frame size is the wire limit (review r1)
+### The frame ceiling (review r1 and r2)
 
 **Reason.** `frame_ceiling()` returned at least amq-protocol's
-`FRAME_MIN_SIZE` (8,192) while `frame_max`, TuneOk, Info and body
-fragmentation used the negotiated value, and `set_frame_max` rounded a lower
-peer offer up to 8,192. With a 4,096 proposal against an offer of 0 or 4,096,
-or a 4,096 offer against a larger proposal, outbound admission and the
-incoming prefix check let through frames between the agreed size and 8,192
-that the broker refuses, or (for the offer) TuneOk disagreed with the offer.
+`FRAME_MIN_SIZE` (8,192) and `set_frame_max` rounded a lower peer offer up to
+it, while TuneOk, Info and body fragmentation used the negotiated value and
+the consumed-length check used the raw proposal. With a 4,096 proposal or
+offer, frames between 4,096 and 8,192 passed outbound admission and the
+incoming prefix check, before Tune (StartOk, SecureOk, Start) and after it,
+although the agreed size, or AMQP 0-9-1's frame-min-size before Tune, is
+4,096.
 
-**Check point.** `NegotiatedConfig::settle_frame_max`, called at the end of
-`tune_connection_configuration` before TuneOk is sent, marks the frame size
-settled and raises it to at least the AMQP 0-9-1 frame-min-size (4,096).
-`frame_ceiling()` then returns exactly `frame_max`, the value TuneOk sent,
-for `admit_frames`, `admit_publish`, the incoming prefix check and buffer
-growth; body fragmentation and the consumed-length check already read
-`frame_max`. Before Tune the ceiling stays `max(8192, proposal)`.
-`set_frame_max` clamps at 4,096 instead of 8,192. Buffers still start at
-8,192 bytes.
+**Check point.** One value, `NegotiatedConfig::frame_ceiling() =
+max(4096, frame_max)`, governs every place a frame size is enforced or a
+buffer grows, before and after Tune: `Channel::admit_frames` (every
+generated method completion, StartOk and SecureOk included),
+`Channel::admit_publish`, body fragmentation (`frame_ceiling − 8`), the
+incoming prefix check and the consumed-length check in `IoLoop::parse`,
+`IoLoop::frame_buffered`, receive growth in `IoLoop::grow_for_next_frame`;
+send growth follows admitted frames. Before Tune `frame_max` is the
+proposal, which `NegotiatedConfig::new` raises to 4,096 when it is nonzero
+and lower, and 0 when omitted, so the pre-Tune ceiling is the proposal or the
+protocol minimum. From Tune on it is the negotiated value TuneOk and Info
+report: `set_frame_max` clamps at 4,096, and a 0 offer against a 0 proposal
+selects `u32::MAX`. Buffers start at 8,192 bytes.
 
 **What upstream does.** v4.11.0 clamps a negotiated `frame_max` to
-`FRAME_MIN_SIZE` (8,192) and has no outbound check; its incoming check reads
-`frame_max`. amqplib (`lib/connection.js`) and amqp091-go (`spec091.go`,
-`FrameMinSize = 4096`) use 4,096 as the protocol minimum and send the
-negotiated value.
+`FRAME_MIN_SIZE` (8,192), has no outbound check and compares incoming frames
+with the raw `frame_max`. amqplib (`lib/connection.js`) and amqp091-go
+(`spec091.go`, `FrameMinSize = 4096`) use 4,096 as the protocol minimum and
+send the negotiated value; RabbitMQ's reader accepts frames up to 4,096
+(plus its framing tolerance) before Tune.
 
-### Serialized receipts take the recorded first error (review r1)
+### One selected end answers every waiter (review r1 and r2)
 
-**Reason.** `IoLoop::critical_error` passed its own transport or state error
-to the handshake resolver, `clear_serialized_frames` and the driver's result
-after `set_connection_error`, which keeps an earlier applied error (for
-example the peer-reply limit applied by the RPC worker). A publication whose
-final frame was still serialized was then rejected with the later write
-failure, and an embedder booking that receipt recorded a cause other than
-the connection's first.
+**Reason.** lapin answered a connection's waiters with whichever error each
+path held: `critical_error` passed its own transport or state error to the
+handshake resolver, the serialized write receipts and the driver result, and
+a later error could replace the first in the record's absence. A limit lapin
+raised while dispatching a frame was only applied later on the RPC worker,
+so a Connection.Close already read behind it was still dispatched, its
+observer accepted it and the embedder booked a peer end, while lapin's own
+record and waiters reported the limit. `clear_serialized_frames` also
+attached a Close captured after the first error to it.
 
-**Check point.** `critical_error` applies the error, then answers the
-handshake resolver, every serialized receipt and its own result with
-`ConnectionStatus::error()` when one is recorded; `clear_serialized_frames`
-reads the same record for its other callers (end of the I/O loop, the
-half-closed handshake). Before any error is recorded, the error passed in is
-the first and is used as before.
+**Check point.** `ConnectionStatus` holds the connection's selected end
+(`error()`). It is selected once, first wins, under the shutdown guard that
+frame dispatch holds: a frame rejection at `admit_rejection`, an accepted
+peer Connection.Close at `on_connection_close_received`, the peer-reply limit
+at `InternalRPCHandle::spawn_peer_reply` (whose callers are all received-frame
+handlers), and any other error when `set_error_state` enters Error.
+`Channels::handle_frame` dispatches no frame once an end is selected
+(after its existing rejection branch), so no later peer Close reaches its
+observer. Every waiter is answered with the selected end:
+`Channels::apply_connection_error` (handshake, pending replies, event,
+channels, consumers and confirmations), `set_connection_closed`,
+`init_connection_shutdown`, `IoLoop::critical_error` (handshake resolver,
+serialized receipts and its result), `clear_serialized_frames` (without
+re-attaching a later Close) and every `Err` the I/O thread returns to
+`ConnectionDriver::join`, the half-close and retry-exhaustion exits included.
+A loop that stops because another thread applied the error returns `Ok(())`,
+as upstream. A refused rejection answers with the selected end.
 
-**What upstream does.** v4.11.0 rejects serialized frames and the handshake
-resolver with the error `critical_error` received; it keeps no first-error
-record.
+**What upstream does.** v4.11.0 keeps no selected end: each path answers
+with the error it received, applies a raised limit only on the worker, and
+dispatches buffered frames after the connection errored.
 
 ### Boundless code relying on these patches
 
@@ -1813,7 +1831,9 @@ record.
   physical-error set, and calls `Channel::admit_publish` before booking a
   publication.
 - `ConnectionErrors::event` books `ConnectionStatus::error()` as an errored
-  connection's end.
+  connection's end; every other Boundless booking of a connection end either
+  converts an error lapin answered with that selected end or is its
+  `CloseObserver`, which lapin calls only before an end is selected.
 - The native limits and their values are listed in Boundless's AMQP guide.
 
 ### Regression evidence

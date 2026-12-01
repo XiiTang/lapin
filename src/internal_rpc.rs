@@ -327,10 +327,14 @@ impl InternalRPCHandle {
         let previous = self.peer_replies.fetch_add(1, Ordering::AcqRel);
         if previous >= PEER_REPLIES {
             self.peer_replies.fetch_sub(1, Ordering::AcqRel);
-            self.set_connection_error(
+            // Every caller is a received frame's handler under the dispatch
+            // shutdown guard: the limit is selected before the next frame,
+            // and its application follows on the worker.
+            let error = self.connection_status.select_end(
                 crate::ResourceLimit::InternalRpcQueueMessages
                     .exceeded(PEER_REPLIES, Some(previous as u64 + 1)),
             );
+            self.set_connection_error(error);
             return;
         }
         let counted = PeerReply(self.peer_replies.clone());

@@ -397,7 +397,9 @@ impl<
                     })) {
                         error!(?err, "Failed to close IO stream");
                     }
-                res
+                // An error result is the connection's selected end once one
+                // is selected. A loop another thread stopped returns Ok(()).
+                res.map_err(|error| self.connection_status.error().unwrap_or(error))
             }).map_err(|err| Error::io(err, &runtime))?;
         waker.wake();
         Ok(handle)
@@ -509,11 +511,10 @@ impl<
     }
 
     fn clear_serialized_frames(&mut self, error: Error) {
-        let error = self
-            .connection_status
-            .error()
-            .unwrap_or(error)
-            .with_remote_close(self.connection_status.remote_close());
+        let error = match self.connection_status.error() {
+            Some(selected) => selected,
+            None => error.with_remote_close(self.connection_status.remote_close()),
+        };
         if !self.serialized_frames.is_empty() {
             trace!(
                 "We're quitting but had leftover frames, tag them as 'not sent' with current error"
@@ -813,8 +814,8 @@ impl<
         match parse_frame(context) {
             Ok((i, f)) => {
                 let consumed = self.receive_buffer.offset(i);
-                let frame_max = self.configuration.frame_max() as usize;
-                if frame_max > 0 && consumed > frame_max {
+                let frame_max = self.configuration.frame_ceiling() as usize;
+                if consumed > frame_max {
                     error!(bytes = consumed, "received large frame");
                     return self
                         .critical_error(
