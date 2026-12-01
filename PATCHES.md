@@ -1888,3 +1888,22 @@ Code at `477c764`, macOS arm64, through the Boundless pool:
   IOError match, `must_use_candidate` on `DispatchKey::same`).
 - `cargo fmt --check`: the only difference is `promise.rs`'s
   `map_dispatch` test, unchanged since `a939740`.
+
+Code at `daa54fe` (review rounds r1 to r5: the frame ceiling and the
+selected end), through the Boundless pool, the same `cargo nextest run`
+command: Linux x86_64 (run `rt-d413c288b3c5458e91a488f745f0f16b`) and macOS
+arm64 (run `rt-aca783e7c26e4c209ee4f820ba678794`), each exit 0, 142 passed.
+New or changed tests in `connection::memory_limit_tests`:
+`a_lower_tune_offer_governs_before_open_ok` and
+`outbound_frames_over_the_ceiling_are_refused_before_anything_is_sent`
+(offers 8,192 and 4,096 and a 4,096 proposal against a 0 offer: one byte over
+the agreed size refused, exactly that size sent, sibling work completes);
+`a_start_ok_over_the_pre_tune_ceiling_fails_the_handshake_locally` (omitted,
+4,096, 1,024 and 131,072 proposals; a StartOk between 4,096 and 8,192 is
+refused before it is written);
+`an_incoming_frame_over_a_low_proposal_is_refused_before_tune`;
+`a_close_read_behind_the_reply_limit_is_not_dispatched` (the observer is never
+called and the end is the limit); and
+`a_serialized_write_is_answered_with_the_selected_end`. In `supplied_driver`,
+`close_during_async_authentication_retains_peer_facts` now expects the
+accepted Close, the selected end, as the driver's result.
