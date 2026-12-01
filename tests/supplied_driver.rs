@@ -594,9 +594,13 @@ async fn close_during_async_authentication_retains_peer_facts() {
                     if cause.kind() == io::ErrorKind::ConnectionAborted));
             }
             if route == 0 {
-                assert!(matches!(driver.kind(), lapin::ErrorKind::IOError(cause)
-                    if cause.kind() == io::ErrorKind::ConnectionAborted
-                        || eof_after_start && cause.kind() == io::ErrorKind::UnexpectedEof));
+                // The accepted Close is the connection's selected end: the
+                // driver's error result is that end, not the later EOF.
+                assert!(
+                    matches!(driver.kind(), lapin::ErrorKind::ProtocolError(error)
+                    if error.get_id() == 403),
+                    "route={route}, eof={eof_after_start}, driver={driver:?}"
+                );
             } else {
                 assert!(matches!(driver.kind(), lapin::ErrorKind::InvalidChannel(7)));
             }
