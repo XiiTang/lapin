@@ -799,46 +799,51 @@ impl Channel {
         self.report_protocol_violation(error, class_id, method_id)
     }
 
+    pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {
+        self.status.retains_content(class_id)
+    }
+
     pub(crate) fn handle_content_header_frame(
         &self,
         class_id: Identifier,
         size: PayloadSize,
         properties: BasicProperties,
     ) -> Result<()> {
-        let reservation = self
-            .configuration
-            .budget
-            .as_ref()
-            .map(|b| b.reserve(size))
-            .transpose()?;
         self.status.set_content_length(
             self.id,
             class_id,
             size,
-            |delivery_cause, confirm_mode| match delivery_cause {
-                DeliveryCause::Consume(consumer_tag) => {
-                    self.consumers.handle_content_header_frame(
-                        consumer_tag,
-                        size,
-                        properties,
-                        reservation,
-                    );
+            |delivery_cause, confirm_mode| {
+                let reservation = match &self.configuration.budget {
+                    Some(budget) if delivery_cause.retains_content() => Some(budget.reserve(size)?),
+                    Some(budget) => {
+                        budget.validate_message_size(size)?;
+                        None
+                    }
+                    None => None,
+                };
+                match delivery_cause {
+                    DeliveryCause::Consume(Some(consumer)) => {
+                        consumer.handle_content_header_frame(size, properties, reservation);
+                    }
+                    DeliveryCause::Consume(None) => {}
+                    DeliveryCause::Get => {
+                        self.basic_get_delivery.handle_content_header_frame(
+                            size,
+                            properties,
+                            reservation,
+                        );
+                    }
+                    DeliveryCause::Return => {
+                        self.returned_messages.handle_content_header_frame(
+                            size,
+                            properties,
+                            reservation,
+                            confirm_mode,
+                        );
+                    }
                 }
-                DeliveryCause::Get => {
-                    self.basic_get_delivery.handle_content_header_frame(
-                        size,
-                        properties,
-                        reservation,
-                    );
-                }
-                DeliveryCause::Return => {
-                    self.returned_messages.handle_content_header_frame(
-                        size,
-                        properties,
-                        reservation,
-                        confirm_mode,
-                    );
-                }
+                Ok(())
             },
             |msg| {
                 let error = AMQPError::new(AMQPHardError::FRAMEERROR.into(), msg.into());
@@ -853,10 +858,10 @@ impl Channel {
             self.id,
             payload.len() as PayloadSize,
             |delivery_cause, remaining_size, confirm_mode| match delivery_cause {
-                DeliveryCause::Consume(consumer_tag) => {
-                    self.consumers
-                        .handle_body_frame(consumer_tag, remaining_size, payload);
+                DeliveryCause::Consume(Some(consumer)) => {
+                    consumer.handle_body_frame(remaining_size, payload);
                 }
+                DeliveryCause::Consume(None) => {}
                 DeliveryCause::Get => {
                     self.basic_get_delivery
                         .handle_body_frame(remaining_size, payload);
@@ -886,8 +891,55 @@ impl Channel {
         }
     }
 
-    fn before_basic_cancel(&self, consumer_tag: &str) {
-        self.consumers.start_cancel_one(consumer_tag);
+    /// Cancel by wire tag, as in the ordinary lapin API.
+    pub async fn basic_cancel(&self, tag: ShortString, options: BasicCancelOptions) -> Result<()> {
+        self.basic_cancel_completion(tag, options)?.await
+    }
+
+    /// Native completion for the ordinary tag-addressed operation.
+    pub fn basic_cancel_completion(
+        &self,
+        tag: ShortString,
+        options: BasicCancelOptions,
+    ) -> Result<crate::Completion<()>> {
+        let target = self.consumers.get(&tag);
+        if let Some(consumer) = &target {
+            consumer.start_cancel();
+        }
+        self.do_basic_cancel_completion(tag, options, target)
+    }
+
+    /// Cancel the original consumer once or observe its existing exchange.
+    /// The caller holds its protocol operation turn through this completion.
+    pub fn cancel_consumer_completion(&self, consumer: &Consumer) -> Result<crate::Completion<()>> {
+        if !self.status.connected() {
+            return Err(self.status.state_error("basic.cancel"));
+        }
+        let exchange = self.consumers.cancel_exact(consumer, |target, exchange| {
+            target.start_cancel();
+            crate::observe_claimed_dispatch(
+                || {
+                    self.do_basic_cancel_completion(
+                        target.tag(),
+                        BasicCancelOptions { nowait: false },
+                        Some(target),
+                    )
+                },
+                move |result, implied| exchange.finish(result, implied),
+            );
+        })?;
+        let Some(exchange) = exchange else {
+            return Ok(Promise::new_with_data("basic.cancel retired", Ok(())));
+        };
+        let (joined, resolver) = Promise::new_observed("basic.cancel joined");
+        self.internal_rpc.spawn_infallible(async move {
+            let (result, implied) = exchange.wait().await;
+            match implied {
+                Some(cause) => resolver.settle_cancel(cause),
+                None => resolver.complete(result),
+            }
+        });
+        Ok(joined)
     }
 
     fn acknowledgement_error(
@@ -1551,11 +1603,11 @@ impl Channel {
 
     fn on_basic_deliver_received(&self, method: protocol::basic::Deliver) -> Result<()> {
         let class_id = method.get_amqp_class_id();
-        let consumer_tag = method.consumer_tag.clone();
+        let consumer = self.consumers.get(&method.consumer_tag);
         let killswitch = self
             .status
-            .set_will_receive(class_id, DeliveryCause::Consume(consumer_tag.clone()))?;
-        self.consumers.start_delivery(&consumer_tag, |error| {
+            .set_will_receive(class_id, DeliveryCause::Consume(consumer.clone()))?;
+        if let Some(consumer) = consumer {
             let mut delivery = Delivery::new(
                 self.id,
                 method.delivery_tag,
@@ -1563,21 +1615,17 @@ impl Channel {
                 method.routing_key,
                 method.redelivered,
                 Some(self.internal_rpc.clone()),
-                Some(error),
+                Some(consumer.error()),
                 killswitch,
             );
             delivery.generation = self.status.generation();
-            delivery
-        });
+            consumer.start_new_delivery(delivery);
+        }
         Ok(())
     }
 
-    pub(crate) fn deregister_consumer(&self, consumer_tag: &str) {
-        self.consumers.deregister(consumer_tag);
-    }
-
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        self.deregister_consumer(method.consumer_tag.as_str());
+        self.consumers.deregister(method.consumer_tag.as_str());
         if !method.nowait {
             let channel = self.clone();
             self.internal_rpc.spawn_peer_reply(async move {
@@ -1587,8 +1635,24 @@ impl Channel {
         Ok(())
     }
 
-    fn on_basic_cancel_ok_received(&self, method: protocol::basic::CancelOk) -> Result<()> {
-        self.deregister_consumer(method.consumer_tag.as_str());
+    fn on_basic_cancel_ok_received(
+        &self,
+        method: protocol::basic::CancelOk,
+        requested_tag: ShortString,
+        target: Option<Consumer>,
+    ) -> Result<()> {
+        if method.consumer_tag != requested_tag {
+            return self.handle_invalid_contents(
+                format!(
+                    "basic.cancel-ok named a different consumer on channel {}",
+                    self.id
+                ),
+                method.get_amqp_class_id(),
+                method.get_amqp_method_id(),
+            );
+        }
+        self.consumers
+            .finish_cancel(&requested_tag, target.as_ref());
         Ok(())
     }
 

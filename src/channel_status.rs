@@ -167,8 +167,12 @@ impl ChannelStatus {
         Ok(inner.killswitch.clone())
     }
 
+    pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {
+        self.read().receiver_state.retains_content(class_id)
+    }
+
     pub(crate) fn set_content_length<
-        Handler: FnOnce(&DeliveryCause, bool),
+        Handler: FnOnce(&DeliveryCause, bool) -> Result<()>,
         OnInvalidClass: FnOnce(String) -> Result<()>,
         OnError: FnOnce(String) -> Result<()>,
     >(

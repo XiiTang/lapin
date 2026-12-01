@@ -2,7 +2,7 @@ use crate::{
     BasicProperties, Error, Result,
     channel_closer::ChannelCloser,
     consumer_canceler::ConsumerCanceler,
-    consumer_status::ConsumerStatus,
+    consumer_status::{ConsumerState, ConsumerStatus},
     error_holder::ErrorHolder,
     internal_rpc::InternalRPCHandle,
     listener::Listener,
@@ -235,8 +235,58 @@ impl Consumer {
             .reset(self.options.no_ack, self.status.delegate());
     }
 
+    /// Drop unread and partially assembled deliveries for this exact consumer.
+    /// Future content still advances the connection's frame parser.
+    pub fn abandon_deliveries(&self) {
+        {
+            let mut inner = self.lock_inner();
+            inner.abandoned = true;
+            inner.current_message = None;
+            inner.drop_prefetched_messages(None);
+        }
+        self.internal_rpc.wake();
+    }
+
+    pub(crate) fn retains_deliveries(&self) -> bool {
+        !self.lock_inner().abandoned
+    }
+
     pub(crate) fn start_new_delivery(&self, delivery: Delivery) {
-        self.lock_inner().current_message = Some(delivery);
+        let mut inner = self.lock_inner();
+        if !inner.abandoned {
+            inner.current_message = Some(delivery);
+        }
+    }
+
+    /// Whether this original registration has been retired.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.status.state() == ConsumerState::Canceled
+    }
+
+    /// Observe retirement independently of reading deliveries or sending Cancel.
+    pub async fn retired(&self) {
+        let mut listener = self.listener.clone();
+        future::poll_fn(|cx| {
+            loop {
+                listener.arm();
+                if self.is_retired() {
+                    return Poll::Ready(());
+                }
+                if listener.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        })
+        .await;
+    }
+
+    pub(crate) fn cancel_exchange(&self) -> Option<CancelExchange> {
+        self.lock_inner().cancel_exchange.clone()
+    }
+
+    pub(crate) fn start_cancel_exchange(&self, exchange: CancelExchange) {
+        self.lock_inner().cancel_exchange = Some(exchange);
     }
 
     pub(crate) fn handle_content_header_frame(
@@ -267,13 +317,13 @@ impl Consumer {
 
     pub(crate) fn cancel(&self) {
         trace!(consumer_tag=%self.consumer_tag, "cancel");
-        let mut status = self.status.write();
-        self.dispatch(
-            Ok(None),
-            "failed to send cancel to consumer",
-            status.delegate(),
-        );
-        status.cancel();
+        let delegate = {
+            let mut status = self.status.write();
+            let delegate = status.delegate();
+            status.cancel();
+            delegate
+        };
+        self.dispatch(Ok(None), "failed to send cancel to consumer", delegate);
     }
 
     pub(crate) fn send_error(&self, error: Error) {
@@ -330,6 +380,45 @@ impl Consumer {
     }
 }
 
+impl PartialEq for Consumer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for Consumer {}
+
+type CancelResult = (Result<()>, Option<Error>);
+
+#[derive(Clone, Default)]
+pub(crate) struct CancelExchange {
+    outcome: Arc<Mutex<Option<CancelResult>>>,
+    listener: Listener,
+}
+
+impl CancelExchange {
+    pub(crate) fn finish(&self, result: Result<()>, implied: Option<Error>) {
+        *self.outcome.lock().unwrap() = Some((result, implied));
+        self.listener.notify();
+    }
+
+    pub(crate) async fn wait(&self) -> CancelResult {
+        let mut listener = self.listener.clone();
+        future::poll_fn(|cx| {
+            loop {
+                listener.arm();
+                if let Some(result) = self.outcome.lock().unwrap().clone() {
+                    return Poll::Ready(result);
+                }
+                if listener.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        })
+        .await
+    }
+}
+
 impl fmt::Debug for Consumer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Consumer");
@@ -353,6 +442,8 @@ impl Drop for Consumer {
 
 struct Inner {
     current_message: Option<Delivery>,
+    abandoned: bool,
+    cancel_exchange: Option<CancelExchange>,
     deliveries_out: Receiver<DeliveryResult>,
     internal_rpc: InternalRPCHandle,
     tag: ShortString,
@@ -366,6 +457,8 @@ impl Inner {
     ) -> Self {
         Self {
             current_message: None,
+            abandoned: false,
+            cancel_exchange: None,
             deliveries_out,
             internal_rpc,
             tag: consumer_tag,

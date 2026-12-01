@@ -227,7 +227,7 @@ pub(crate) enum Reply {
         Option<Consumer>,
         crate::limits::ConsumerSlot,
     ),
-    BasicCancelOk(PromiseResolver<()>),
+    BasicCancelOk(PromiseResolver<()>, ShortString, Option<Consumer>),
     BasicGetOk(PromiseResolver<Option<BasicGetMessage>>),
     BasicRecoverOk(PromiseResolver<()>),
     ConnectionOpenOk(PromiseResolver<()>, Box<Connection>, HandshakeResolver),
@@ -592,29 +592,22 @@ impl Channel {
     /// Prefer calling this over simply dropping the [`Consumer`]: an explicit cancel
     /// sends the cancellation through the server so that no further messages are
     /// delivered, whereas a drop only discards already-delivered ones.
-    pub async fn basic_cancel(
-        &self,
-        consumer_tag: ShortString,
-        options: BasicCancelOptions,
-    ) -> Result<()> {
-        self.basic_cancel_completion(consumer_tag, options)?.await
-    }
-
     /// Admit this operation and return its native completion receiver.
     /// Install a sink before handing the receiver to a bounded waiter.
-    pub fn basic_cancel_completion(
+    fn do_basic_cancel_completion(
         &self,
         consumer_tag: ShortString,
         options: BasicCancelOptions,
+        target: Option<Consumer>,
     ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.cancel"));
         }
 
-        self.before_basic_cancel(consumer_tag.as_str());
+        let requested_tag = consumer_tag.clone();
         let BasicCancelOptions { nowait } = options;
         let (promise, resolver) = Promise::new("basic.cancel");
-        let reply = Reply::BasicCancelOk(resolver.clone());
+        let reply = Reply::BasicCancelOk(resolver.clone(), requested_tag.clone(), target.clone());
         let nowait_reply = nowait.then(|| protocol::basic::CancelOk {
             consumer_tag: consumer_tag.clone(),
         });
@@ -626,14 +619,18 @@ impl Channel {
         ));
 
         self.admit_frames(&method)?;
-        self.send_method_frame(
-            method,
-            Box::new(resolver.clone()),
-            Some(ExpectedReply(reply, Box::new(resolver))),
-            None,
-        );
         if let Some(nowait_reply) = nowait_reply {
-            self.receive_basic_cancel_ok(nowait_reply)?;
+            self.send_method_frame(method, Box::new(resolver.clone()), None, None);
+            let result = self.on_basic_cancel_ok_received(nowait_reply, requested_tag, target);
+            resolver.complete(result.clone());
+            result?;
+        } else {
+            self.send_method_frame(
+                method,
+                Box::new(resolver.clone()),
+                Some(ExpectedReply(reply, Box::new(resolver))),
+                None,
+            );
         }
         Ok(promise)
     }
@@ -675,8 +672,8 @@ impl Channel {
         match self.frames.find_expected_reply(self.id, |reply| {
             matches!(&reply.0, Reply::BasicCancelOk(..))
         }) {
-            Some(Reply::BasicCancelOk(resolver)) => {
-                let res = self.on_basic_cancel_ok_received(method);
+            Some(Reply::BasicCancelOk(resolver, requested_tag, target)) => {
+                let res = self.on_basic_cancel_ok_received(method, requested_tag, target);
                 resolver.complete(res.clone());
                 res
             }

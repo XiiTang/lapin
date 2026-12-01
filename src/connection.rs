@@ -775,7 +775,7 @@ mod tests {
             AMQPFrame::Heartbeat,
             Box::new(other_resolver.clone()),
             Some(ExpectedReply(
-                Reply::BasicCancelOk(other_resolver.clone()),
+                Reply::BasicCancelOk(other_resolver.clone(), "cancel".into(), None),
                 Box::new(other_resolver),
             )),
             None,
@@ -905,7 +905,7 @@ mod tests {
             FieldTable::default(),
         );
         if let Some(c) = channels.get(channel.id()) {
-            c.register_consumer(consumer_tag.clone(), consumer);
+            c.register_consumer(consumer_tag.clone(), consumer.clone());
             c.register_queue(queue_name.clone(), Default::default(), Default::default());
         }
         // Now test the state machine behaviour
@@ -923,7 +923,7 @@ mod tests {
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::WillReceiveContent(
                 class_id,
-                DeliveryCause::Consume(consumer_tag.clone()),
+                DeliveryCause::Consume(Some(consumer.clone())),
             );
             assert_eq!(channel_state, expected_state);
         }
@@ -938,8 +938,10 @@ mod tests {
             );
             channels.handle_frame(header_frame).unwrap();
             let channel_state = channel.status().receiver_state();
-            let expected_state =
-                ChannelReceiverState::ReceivingContent(DeliveryCause::Consume(consumer_tag), 2);
+            let expected_state = ChannelReceiverState::ReceivingContent(
+                DeliveryCause::Consume(Some(consumer.clone())),
+                2,
+            );
             assert_eq!(channel_state, expected_state);
         }
         {
@@ -971,7 +973,7 @@ mod tests {
             FieldTable::default(),
         );
         if let Some(c) = channels.get(channel.id()) {
-            c.register_consumer(consumer_tag.clone(), consumer);
+            c.register_consumer(consumer_tag.clone(), consumer.clone());
             c.register_queue(queue_name.clone(), Default::default(), Default::default());
         }
         // Now test the state machine behaviour
@@ -989,7 +991,7 @@ mod tests {
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::WillReceiveContent(
                 class_id,
-                DeliveryCause::Consume(consumer_tag),
+                DeliveryCause::Consume(Some(consumer.clone())),
             );
             assert_eq!(channel_state, expected_state);
         }

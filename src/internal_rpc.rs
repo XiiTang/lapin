@@ -258,13 +258,6 @@ impl InternalRPCHandle {
         promise
     }
 
-    pub(crate) fn deregister_consumer(&self, channel_id: ChannelId, consumer_tag: ShortString) {
-        self.send(InternalCommand::DeregisterConsumer(
-            channel_id,
-            consumer_tag,
-        ));
-    }
-
     pub(crate) fn finish_connection_shutdown(&self) {
         self.send(InternalCommand::FinishConnectionShutdown);
     }
@@ -475,7 +468,6 @@ enum InternalCommand {
         Option<Arc<dyn crate::RemoteCloseObserver>>,
         PromiseResolver<Channel>,
     ),
-    DeregisterConsumer(ChannelId, ShortString),
     FinishConnectionShutdown,
     FinishFrameRejection(Error),
     RejectFrame(
@@ -777,11 +769,6 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                             move |result| resolver.complete(result),
                         ),
                         Err(err) => resolver.reject(err),
-                    }
-                }
-                DeregisterConsumer(channel_id, consumer_tag) => {
-                    if let Ok(channel) = get_channel(channel_id) {
-                        channel.deregister_consumer(consumer_tag.as_str());
                     }
                 }
                 FinishConnectionShutdown => channels.finish_connection_shutdown(),

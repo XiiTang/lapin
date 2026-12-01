@@ -207,6 +207,15 @@ impl<T> Completion<T> {
         (promise, resolver)
     }
 
+    pub(crate) fn new_observed(marker: &str) -> (Self, PromiseResolver<T>)
+    where
+        T: Send + 'static,
+    {
+        let (promise, resolver) = Self::new(marker);
+        promise.shared.observe_dispatch();
+        (promise, resolver)
+    }
+
     pub(crate) fn new_with_data(marker: &str, data: Result<T>) -> Self {
         Self::build(marker, Some(data))
     }
@@ -623,22 +632,24 @@ mod tests {
         let key = DispatchKey::default();
         observe_dispatch_with_key(
             key.clone(),
-            || Completion::map_dispatch(
-                "projected value",
-                || {
-                    let (completion, resolver) = Completion::new("raw value");
-                    resolver.observe_dispatch();
-                    let written = resolver.expect_method(60, 20).unwrap();
-                    let expected = resolver.expected_dispatch().unwrap();
-                    assert!(expected.key.same(&key));
-                    assert_eq!((expected.class, expected.method), (60, 20));
-                    assert!(Arc::ptr_eq(&expected.written, &written));
-                    resolver.resolve(7);
-                    assert_eq!(received.try_recv().unwrap().unwrap(), 8);
-                    Ok(completion)
-                },
-                |value| value + 1,
-            ),
+            || {
+                Completion::map_dispatch(
+                    "projected value",
+                    || {
+                        let (completion, resolver) = Completion::new("raw value");
+                        resolver.observe_dispatch();
+                        let written = resolver.expect_method(60, 20).unwrap();
+                        let expected = resolver.expected_dispatch().unwrap();
+                        assert!(expected.key.same(&key));
+                        assert_eq!((expected.class, expected.method), (60, 20));
+                        assert!(Arc::ptr_eq(&expected.written, &written));
+                        resolver.resolve(7);
+                        assert_eq!(received.try_recv().unwrap().unwrap(), 8);
+                        Ok(completion)
+                    },
+                    |value| value + 1,
+                )
+            },
             move |result| sent.send(result).unwrap(),
         );
         assert!(received.try_recv().is_err());

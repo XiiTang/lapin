@@ -519,12 +519,26 @@
     },
     "cancel": {
       "metadata": {
-        "start_hook": {
-          "params": ["consumer_tag.as_str()"]
-        },
+        "require_wrapper": true,
+        "completion_only": true,
+        "extra_args": [{ "name": "target", "type": "Option<Consumer>" }],
+        "init_clones": [{ "from": "consumer_tag", "to": "requested_tag" }],
+        "state": [
+          { "name": "requested_tag", "type": "ShortString", "clone": true },
+          { "name": "target", "type": "Option<Consumer>", "clone": true }
+        ],
         "nowait_hook": {
-          "fields": ["consumer_tag"]
+          "fields": ["consumer_tag"],
+          "exact_cancel": true
         }
+      }
+    },
+    "cancel-ok": {
+      "metadata": {
+        "state": [
+          { "name": "requested_tag", "type": "ShortString" },
+          { "name": "target", "type": "Option<Consumer>" }
+        ]
       }
     },
     "publish": {

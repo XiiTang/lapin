@@ -266,7 +266,9 @@ impl<
     fn no_room(&self, frame: &AMQPFrame) -> bool {
         match (frame, &self.configuration.budget) {
             (AMQPFrame::Header(channel_id, header), Some(budget)) => {
-                *channel_id != 0 && !budget.has_room(header.body_size)
+                self.channels.get(*channel_id).is_some_and(|channel| {
+                    channel.retains_content(header.class_id) && !budget.has_room(header.body_size)
+                })
             }
             _ => false,
         }

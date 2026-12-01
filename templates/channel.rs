@@ -151,6 +151,16 @@ impl Channel {
     self.send_method_frame_with_body("{{class.name}}.{{method.name}}", method, payload, properties, start_hook_res)
     {{else}}
     {{#if method.metadata.resolver_hook ~}}{{method.metadata.resolver_hook}}{{/if ~}}
+    {{#if method.metadata.nowait_hook.exact_cancel ~}}
+    if let Some(nowait_reply) = nowait_reply {
+      self.send_method_frame(method, Box::new(resolver.clone()), None, None);
+      let result = self.on_basic_cancel_ok_received(nowait_reply, requested_tag, target);
+      resolver.complete(result.clone());
+      result?;
+    } else {
+      self.send_method_frame(method, Box::new(resolver.clone()), Some(ExpectedReply(reply, Box::new(resolver))), None);
+    }
+    {{else}}
     self.send_method_frame(method, Box::new(resolver.clone()), {{#if method.synchronous ~}}Some(ExpectedReply(reply, Box::new(resolver))), None{{else if method.metadata.connection_step ~}}Some(ExpectedReply(Reply::ConnectionStep(ConnectionStep::{{method.metadata.connection_step}}), Box::new(resolver.clone()))), Some(resolver){{else}}None, Some(resolver){{/if ~}});
     {{#if method.metadata.end_hook ~}}
     self.on_{{snake class.name false}}_{{snake method.name false}}_sent({{#if method.metadata.end_hook.params ~}}{{#each method.metadata.end_hook.params as |param| ~}}{{#unless @first ~}}, {{/unless ~}}{{param}}{{/each ~}}{{/if ~}});
@@ -161,6 +171,7 @@ impl Channel {
     if let Some(nowait_reply) = nowait_reply {
       self.receive_{{snake class.name false}}_{{snake method.name false}}_ok(nowait_reply)?;
     }
+    {{/if ~}}
     {{/if ~}}
     {{/if ~}}
     Ok(promise)

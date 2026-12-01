@@ -2,7 +2,6 @@ use crate::{
     Error, PromiseResolver,
     channel::Reply,
     connection_step::{ConnectionStep, HandshakeResolver},
-    internal_rpc::InternalRPCHandle,
     promise::Cancelable,
     types::{ChannelId, FrameSize},
 };
@@ -194,8 +193,8 @@ impl Frames {
         self.lock_inner().has_pending()
     }
 
-    pub(crate) fn drop_pending(&self, error: Error, internal_rpc: &InternalRPCHandle) {
-        self.lock_inner().drop_pending(error, internal_rpc);
+    pub(crate) fn drop_pending(&self, error: Error) {
+        self.lock_inner().drop_pending(error);
     }
 
     pub(crate) fn take_expected_replies(
@@ -508,11 +507,11 @@ impl Inner {
             && self.low_prio_frames.is_empty())
     }
 
-    fn drop_pending(&mut self, error: Error, internal_rpc: &InternalRPCHandle) {
-        Self::drop_pending_frames(&mut self.retry_frames, error.clone(), internal_rpc);
-        Self::drop_pending_frames(&mut self.publish_frames, error.clone(), internal_rpc);
-        Self::drop_pending_frames(&mut self.frames, error.clone(), internal_rpc);
-        Self::drop_pending_frames(&mut self.low_prio_frames, error.clone(), internal_rpc);
+    fn drop_pending(&mut self, error: Error) {
+        Self::drop_pending_frames(&mut self.retry_frames, error.clone());
+        Self::drop_pending_frames(&mut self.publish_frames, error.clone());
+        Self::drop_pending_frames(&mut self.frames, error.clone());
+        Self::drop_pending_frames(&mut self.low_prio_frames, error.clone());
         self.clear_all_expected_replies(error.clone());
         self.errors
             .0
@@ -521,15 +520,10 @@ impl Inner {
             .connection = Some(error);
     }
 
-    fn drop_pending_frames(
-        frames: &mut VecDeque<FrameEntry>,
-        error: Error,
-        internal_rpc: &InternalRPCHandle,
-    ) {
+    fn drop_pending_frames(frames: &mut VecDeque<FrameEntry>, error: Error) {
         for frame in std::mem::take(frames) {
             match frame.frame {
-                AMQPFrame::Method(channel_id, AMQPClass::Basic(AMQPMethod::Cancel(cancel))) => {
-                    internal_rpc.deregister_consumer(channel_id, cancel.consumer_tag);
+                AMQPFrame::Method(_, AMQPClass::Basic(AMQPMethod::Cancel(_))) => {
                     frame.sending.resolve();
                 }
                 _ => frame.reject(error.clone()),
@@ -568,7 +562,7 @@ impl Inner {
         while let Some(reply) = expected_replies.pop_front() {
             match &reply.0 {
                 Reply::ChannelCloseOk(_) => return Some(reply.0),
-                Reply::BasicCancelOk(resolver) => resolver.settle_cancel(error.clone()),
+                Reply::BasicCancelOk(resolver, ..) => resolver.settle_cancel(error.clone()),
                 _ => reply.1.cancel(error.clone()),
             }
         }
@@ -590,7 +584,7 @@ impl Inner {
     fn cancel_expected_reply(reply: ExpectedReply, error: Error) {
         let ExpectedReply(reply, cancel) = reply;
         match reply {
-            Reply::BasicCancelOk(resolver) => resolver.settle_cancel(error),
+            Reply::BasicCancelOk(resolver, ..) => resolver.settle_cancel(error),
             _ => cancel.cancel(error.clone()),
         }
     }

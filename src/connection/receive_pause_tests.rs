@@ -503,3 +503,214 @@ async fn a_read_before_the_pause_is_recorded_still_resumes_parsing() {
     ends(connection.close(200, "done".into())).await.unwrap();
     ends(peer).await.unwrap();
 }
+
+async fn grant(stream: &mut TcpStream) -> crate::types::ShortString {
+    let AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::Consume(consume))) =
+        read(stream).await
+    else {
+        panic!("expected Basic.Consume");
+    };
+    send(
+        stream,
+        1,
+        AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+            consumer_tag: consume.consumer_tag.clone(),
+        })),
+    )
+    .await;
+    consume.consumer_tag
+}
+
+async fn delivery(stream: &mut TcpStream, consumer_tag: crate::types::ShortString, tag: u8) {
+    send(
+        stream,
+        1,
+        AMQPClass::Basic(basic::AMQPMethod::Deliver(basic::Deliver {
+            consumer_tag,
+            delivery_tag: u64::from(tag),
+            ..Default::default()
+        })),
+    )
+    .await;
+    write(
+        stream,
+        AMQPFrame::Header(
+            1,
+            AMQPContentHeader {
+                class_id: 60,
+                body_size: 1,
+                properties: Default::default(),
+            },
+        ),
+    )
+    .await;
+    write(stream, AMQPFrame::Body(1, vec![tag])).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandonment_resumes_a_held_header_without_releasing_a_reservation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut stream = established(listener).await;
+        open_channel(&mut stream).await;
+        let healthy = grant(&mut stream).await;
+        let abandoned = grant(&mut stream).await;
+        delivery(&mut stream, healthy, 1).await;
+        delivery(&mut stream, abandoned.clone(), 2).await;
+        let AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::Cancel(cancel))) =
+            read(&mut stream).await
+        else {
+            panic!("expected Basic.Cancel");
+        };
+        assert_eq!(cancel.consumer_tag, abandoned);
+        send(
+            &mut stream,
+            1,
+            AMQPClass::Basic(basic::AMQPMethod::CancelOk(basic::CancelOk {
+                consumer_tag: abandoned,
+            })),
+        )
+        .await;
+        close(&mut stream).await;
+    });
+    let connection = connect(
+        address,
+        Some(ReceiveLimits {
+            message_bytes: 1,
+            retained_bytes: 1,
+            retained_messages: 1,
+        }),
+    )
+    .await;
+    let channel = ends(connection.create_channel()).await.unwrap();
+    let mut healthy = ends(channel.basic_consume(
+        "q".into(),
+        "healthy".into(),
+        Default::default(),
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let abandoned = ends(channel.basic_consume(
+        "q".into(),
+        "abandoned".into(),
+        Default::default(),
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let held = ends(healthy.next()).await.unwrap().unwrap();
+    until(|| {
+        connection
+            .configuration
+            .negotiated_config
+            .budget
+            .as_ref()
+            .unwrap()
+            .waiting()
+    })
+    .await;
+    abandoned.abandon_deliveries();
+    ends(channel.cancel_consumer_completion(&abandoned).unwrap())
+        .await
+        .unwrap();
+    assert!(abandoned.is_retired());
+    assert_eq!(held.data, [1]);
+    ends(connection.close(200, "done".into())).await.unwrap();
+    ends(peer).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut stream = established(listener).await;
+        open_channel(&mut stream).await;
+        let old = grant(&mut stream).await;
+        let AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::Cancel(cancel))) =
+            read(&mut stream).await
+        else {
+            panic!("expected one Basic.Cancel");
+        };
+        assert_eq!(cancel.consumer_tag, old);
+        send(
+            &mut stream,
+            1,
+            AMQPClass::Basic(basic::AMQPMethod::Cancel(basic::Cancel {
+                consumer_tag: old.clone(),
+                nowait: false,
+            })),
+        )
+        .await;
+        // Accept both the peer acknowledgement and the unrelated Consume
+        // regardless of their wire order.
+        let mut replacement = false;
+        let mut acknowledged = false;
+        while !replacement || !acknowledged {
+            match read(&mut stream).await {
+                AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::CancelOk(ok))) => {
+                    assert_eq!(ok.consumer_tag, old);
+                    assert!(!acknowledged);
+                    acknowledged = true;
+                }
+                AMQPFrame::Method(1, AMQPClass::Basic(basic::AMQPMethod::Consume(consume))) => {
+                    assert_eq!(consume.consumer_tag, old);
+                    assert!(!replacement);
+                    send(
+                        &mut stream,
+                        1,
+                        AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+                            consumer_tag: old.clone(),
+                        })),
+                    )
+                    .await;
+                    replacement = true;
+                }
+                frame => panic!("unexpected frame {frame:?}"),
+            }
+        }
+        send(
+            &mut stream,
+            1,
+            AMQPClass::Basic(basic::AMQPMethod::CancelOk(basic::CancelOk {
+                consumer_tag: old.clone(),
+            })),
+        )
+        .await;
+        delivery(&mut stream, old, 7).await;
+        close(&mut stream).await;
+    });
+    let connection = connect(address, None).await;
+    let channel = ends(connection.create_channel()).await.unwrap();
+    let old = ends(channel.basic_consume(
+        "q".into(),
+        "reused".into(),
+        Default::default(),
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let first = channel.cancel_consumer_completion(&old).unwrap();
+    let joined = channel.cancel_consumer_completion(&old).unwrap();
+    ends(old.retired()).await;
+    let mut replacement = ends(channel.basic_consume(
+        "q".into(),
+        "reused".into(),
+        Default::default(),
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    ends(first).await.unwrap();
+    ends(joined).await.unwrap();
+    ends(channel.cancel_consumer_completion(&old).unwrap())
+        .await
+        .unwrap();
+    let message = ends(replacement.next()).await.unwrap().unwrap();
+    assert_eq!(message.data, [7]);
+    assert!(!replacement.is_retired());
+    ends(connection.close(200, "done".into())).await.unwrap();
+    ends(peer).await.unwrap();
+}

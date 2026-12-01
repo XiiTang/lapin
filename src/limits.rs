@@ -153,11 +153,17 @@ impl Budget {
         used.waiting = !room;
         room
     }
-    pub(crate) fn reserve(&self, bytes: u64) -> crate::Result<Reservation> {
-        let limits = self.0.limits;
-        if bytes > limits.message_bytes as u64 {
-            return Err(ResourceLimit::MessageBytes.exceeded(limits.message_bytes, Some(bytes)));
+    pub(crate) fn validate_message_size(&self, bytes: u64) -> crate::Result<()> {
+        let maximum = self.0.limits.message_bytes;
+        if bytes > maximum as u64 {
+            return Err(ResourceLimit::MessageBytes.exceeded(maximum, Some(bytes)));
         }
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&self, bytes: u64) -> crate::Result<Reservation> {
+        self.validate_message_size(bytes)?;
+        let limits = self.0.limits;
         let bytes = bytes as usize;
         let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
         let total = used.bytes.checked_add(bytes);

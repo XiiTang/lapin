@@ -1,11 +1,9 @@
 use crate::{
-    BasicProperties, Error,
-    consumer::Consumer,
-    error_holder::ErrorHolder,
+    Error, ErrorKind, Result,
+    consumer::{CancelExchange, Consumer},
     limits::ConsumerSlot,
-    message::Delivery,
     shared::SharedRwLock,
-    types::{PayloadSize, ShortString},
+    types::ShortString,
 };
 use std::{
     borrow::Borrow,
@@ -53,61 +51,49 @@ impl Consumers {
     where
         ShortString: Borrow<S>,
     {
-        if let Some(registered) = self.write().remove(consumer_tag) {
+        let mut entries = self.write();
+        if let Some(registered) = entries.get(consumer_tag) {
             registered.consumer.cancel();
+            entries.remove(consumer_tag);
         }
     }
 
-    pub(crate) fn start_cancel_one<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)
-    where
-        ShortString: Borrow<S>,
-    {
-        if let Some(registered) = self.read().get(consumer_tag) {
-            registered.consumer.start_cancel();
-        }
+    pub(crate) fn get(&self, tag: &ShortString) -> Option<Consumer> {
+        self.read().get(tag).map(|entry| entry.consumer.clone())
     }
 
-    pub(crate) fn start_delivery<S: Hash + Eq + ?Sized, F: FnOnce(ErrorHolder) -> Delivery>(
+    /// Admit an exchange or join the original one, independently of tag reuse.
+    /// The wire callback can complete synchronously and never enters this registry.
+    pub(crate) fn cancel_exact(
         &self,
-        consumer_tag: &S,
-        message: F,
-    ) where
-        ShortString: Borrow<S>,
-    {
-        if let Some(registered) = self.read().get(consumer_tag) {
-            let consumer = &registered.consumer;
-            consumer.start_new_delivery(message(consumer.error()));
+        consumer: &Consumer,
+        dispatch: impl FnOnce(Consumer, CancelExchange),
+    ) -> Result<Option<CancelExchange>> {
+        let entries = self.write();
+        if let Some(exchange) = consumer.cancel_exchange() {
+            return Ok(Some(exchange));
         }
+        if consumer.is_retired() {
+            return Ok(None);
+        }
+        let entry = entries
+            .get(&consumer.tag())
+            .filter(|entry| entry.consumer == *consumer)
+            .ok_or_else(|| Error::from(ErrorKind::StaleGeneration))?;
+        let exchange = CancelExchange::default();
+        entry.consumer.start_cancel_exchange(exchange.clone());
+        dispatch(entry.consumer.clone(), exchange.clone());
+        Ok(Some(exchange))
     }
 
-    pub(crate) fn handle_content_header_frame<S: Hash + Eq + ?Sized>(
-        &self,
-        consumer_tag: &S,
-        size: PayloadSize,
-        properties: BasicProperties,
-        reservation: Option<crate::limits::Reservation>,
-    ) where
-        ShortString: Borrow<S>,
-    {
-        if let Some(registered) = self.read().get(consumer_tag) {
-            registered
-                .consumer
-                .handle_content_header_frame(size, properties, reservation);
-        }
-    }
-
-    pub(crate) fn handle_body_frame<S: Hash + Eq + ?Sized>(
-        &self,
-        consumer_tag: &S,
-        remaining_size: PayloadSize,
-        payload: Vec<u8>,
-    ) where
-        ShortString: Borrow<S>,
-    {
-        if let Some(registered) = self.read().get(consumer_tag) {
-            registered
-                .consumer
-                .handle_body_frame(remaining_size, payload);
+    pub(crate) fn finish_cancel(&self, tag: &ShortString, target: Option<&Consumer>) {
+        let mut entries = self.write();
+        if let Some(entry) = entries
+            .get(tag)
+            .filter(|entry| Some(&entry.consumer) == target)
+        {
+            entry.consumer.cancel();
+            entries.remove(tag);
         }
     }
 

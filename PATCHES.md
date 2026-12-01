@@ -1907,3 +1907,28 @@ called and the end is the limit); and
 `a_serialized_write_is_answered_with_the_selected_end`. In `supplied_driver`,
 `close_during_async_authentication_retains_peer_facts` now expects the
 accepted Close, the selected end, as the driver's result.
+
+## Incarnation-bound consumer retirement
+
+Boundless needs to cancel a consumer whose Reply was released or failed even
+while its unread deliveries fill the connection's receive window. Managed
+Cancel captures the registered Consumer and joins the one pending native
+exchange. CancelOk validates the tag from that exchange and removes only its
+captured consumer. The peer Cancel handler retires the registered consumer
+and independently writes its own acknowledgement. The retirement witness
+remains readable after the registry removes the slot.
+
+Upstream v4.11.0 routes CancelOk by method and deregisters by the reply's
+tag. Its external Consumer drop sends an ordinary tag-addressed Cancel for an
+active handle. The supplied connector already suppresses that drop. The new
+managed operation keeps it suppressed and retains ordinary tag-addressed and
+no-wait entry points for other connectors. No-wait settles its own local
+receipt without consuming an outstanding synchronous CancelOk expectation.
+
+Basic.Deliver binds the original consumer through its header and body.
+Abandonment drops the current delivery and queued local copies and wakes the
+reader. Headers for the abandoned consumer still validate message size and
+content sequence. Their discarded bodies need no retained slots. The
+`receive_pause_tests` regressions check a held header whose native slots
+belong to another consumer, and a crossing Cancel with tag reuse and two
+observers of the same exchange.

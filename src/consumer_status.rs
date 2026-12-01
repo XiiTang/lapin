@@ -81,8 +81,10 @@ impl ConsumerStatusInner {
     }
 
     pub(crate) fn start_cancel(&mut self) {
-        self.state = ConsumerState::Canceling;
-        self.delegate = None;
+        if self.state != ConsumerState::Canceled {
+            self.state = ConsumerState::Canceling;
+            self.delegate = None;
+        }
     }
 
     pub(crate) fn cancel(&mut self) {
