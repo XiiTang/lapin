@@ -52,9 +52,7 @@ struct ConnectorControl {
 impl ConnectorControl {
     fn stop(&self) {
         if self.force_stop.kill() {
-            self.channels.set_connection_error(
-                std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into(),
-            );
+            self.channels.stop_supplied_driver();
             self.tasks.stop();
             self.rpc.stop();
             self.waker.wake();
@@ -97,9 +95,7 @@ impl ConnectionDriver {
         let waker = self.0.waker.clone();
         move || {
             if force.kill() {
-                channels.set_connection_error(
-                    std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into(),
-                );
+                channels.stop_supplied_driver();
                 tasks.stop();
                 rpc.stop();
                 waker.wake();

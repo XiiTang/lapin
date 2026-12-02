@@ -1975,3 +1975,14 @@ connection-close, remote-close-observer and connection-retry integrations:
 145 passed. The workspace check later reached Windows' plain-text checkout
 of three symlinked example tests. The nextest selection above had already
 completed with exit 0.
+
+The supplied driver's explicit stop and the I/O owner's no-verdict drop
+fallback use the same application checkpoint without offering a new error to
+the observer. They still release pending native operations with the existing
+ConnectionAborted sentinel. A selected native error is still offered,
+including a ConnectionAborted returned by the real transport. Upstream has no
+applied-end observer, and its ordinary waiter teardown remains the model for
+the local fallback. Boundless's inherited-cancellation and aborted-open
+fixtures distinguish its local stop from a genuine physical loss.
+`internal_rpc::tests::a_supplied_driver_stop_releases_waiters_without_an_observed_failure`
+drives both sources while a native write is pending.

@@ -209,7 +209,7 @@ impl Channels {
     pub(crate) fn set_connection_closing(&self) {
         let _shutdown = self.connection_status.shutdown_guard();
         if let Some(error) = self.connection_status.rejection() {
-            self.apply_connection_error(error);
+            self.apply_connection_error(error, true);
             return;
         }
         self.connection_status.set_state(ConnectionState::Closing);
@@ -234,7 +234,7 @@ impl Channels {
     pub(crate) fn set_connection_closed(&self, error: Error) {
         let _shutdown = self.connection_status.shutdown_guard();
         if let Some(error) = self.connection_status.rejection() {
-            self.apply_connection_error(error);
+            self.apply_connection_error(error, true);
             return;
         }
         let error = self.selected(error);
@@ -255,7 +255,21 @@ impl Channels {
 
     pub(crate) fn set_connection_error(&self, error: Error) {
         let _shutdown = self.connection_status.shutdown_guard();
-        self.apply_connection_error(self.connection_status.rejection().unwrap_or(error));
+        self.apply_connection_error(self.connection_status.rejection().unwrap_or(error), true);
+    }
+
+    /// The supplied-driver owner stopped native I/O. Its fallback only
+    /// releases native waiters. A real failure already selected still goes
+    /// through its ordinary application.
+    pub(crate) fn stop_supplied_driver(&self) {
+        let _shutdown = self.connection_status.shutdown_guard();
+        match self.connection_status.error() {
+            Some(error) => self.apply_connection_error(error, true),
+            None => self.apply_connection_error(
+                std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into(),
+                false,
+            ),
+        }
     }
 
     /// The connection's selected end, or `error` with its received Close
@@ -267,7 +281,7 @@ impl Channels {
         }
     }
 
-    fn apply_connection_error(&self, error: Error) {
+    fn apply_connection_error(&self, error: Error, observe: bool) {
         if self.connection_status.errored() {
             return;
         }
@@ -275,8 +289,8 @@ impl Channels {
         // The caller holds the shutdown guard. The observer sees the
         // selected error without the state lock, before Error or any
         // rejected native operation can report the transition.
-        if let Some(observe) = &self.configuration.connection_error_observer {
-            observe(&error);
+        if observe && let Some(observer) = &self.configuration.connection_error_observer {
+            observer(&error);
         }
         self.connection_status.set_state(ConnectionState::Error);
 
@@ -348,7 +362,7 @@ impl Channels {
                     )
                 )
             ) {
-                self.apply_connection_error(error.clone());
+                self.apply_connection_error(error.clone(), true);
                 return Err(error);
             }
             return Ok(());
@@ -426,7 +440,7 @@ impl Channels {
     pub(crate) fn init_connection_recovery(&self, error: Error) -> Error {
         let _shutdown = self.connection_status.shutdown_guard();
         if let Some(error) = self.connection_status.rejection() {
-            self.apply_connection_error(error.clone());
+            self.apply_connection_error(error.clone(), true);
             return error;
         }
         trace!("init connection recovery");
@@ -471,7 +485,7 @@ impl Channels {
     pub(crate) fn init_connection_shutdown(&self, error: Error) {
         let _shutdown = self.connection_status.shutdown_guard();
         if let Some(error) = self.connection_status.rejection() {
-            self.apply_connection_error(error);
+            self.apply_connection_error(error, true);
             return;
         }
         let error = self.selected(error);
@@ -481,7 +495,7 @@ impl Channels {
     pub(crate) fn finish_connection_shutdown(&self) {
         let _shutdown = self.connection_status.shutdown_guard();
         if let Some(error) = self.connection_status.rejection() {
-            self.apply_connection_error(error);
+            self.apply_connection_error(error, true);
         }
         self.connection_killswitch.kill();
     }

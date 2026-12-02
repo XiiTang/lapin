@@ -1380,6 +1380,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_supplied_driver_stop_releases_waiters_without_an_observed_failure() {
+        for native_abort in [false, true] {
+            let runtime = Runtime::tokio_current();
+            let uri = crate::uri::AMQPUri::default();
+            let status = crate::ConnectionStatus::new(&uri);
+            status.set_state(crate::ConnectionState::Connected);
+            let socket = crate::socket_state::SocketState::default();
+            let frames = Frames::default();
+            let (write, written) = Promise::new("pending write");
+            frames.push_frames(1, vec![AMQPFrame::Heartbeat], written);
+            let (send, received) = std::sync::mpsc::channel();
+            let properties = crate::ConnectionProperties::default()
+                .with_connection_error_observer(move |error| send.send(error.clone()).unwrap());
+            let config = crate::Configuration::new(&uri, properties);
+            let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
+            let secret_update = SecretUpdate::new(
+                status.clone(),
+                runtime.clone(),
+                config.auth_provider.clone(),
+            );
+            let rpc = InternalRPC::new(
+                runtime,
+                heartbeat,
+                secret_update,
+                frames.clone(),
+                socket.handle(),
+                status.clone(),
+            );
+            let channels = Channels::new(
+                config,
+                status.clone(),
+                socket.handle(),
+                rpc.handle(),
+                frames,
+                crate::events::Events::new(),
+            );
+            if native_abort {
+                channels.set_connection_error(
+                    std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into(),
+                );
+                assert!(received.try_recv().is_ok());
+            } else {
+                channels.stop_supplied_driver();
+            }
+            assert!(status.errored());
+            assert!(matches!(write.try_wait().unwrap().unwrap_err().kind(),
+                ErrorKind::IOError(io) if io.kind() == std::io::ErrorKind::ConnectionAborted
+            ));
+            assert!(received.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn a_full_internal_rpc_queue_reports_its_command_count() {
         let runtime = Runtime::tokio_current();
         let uri = crate::uri::AMQPUri::default();

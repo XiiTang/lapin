@@ -876,12 +876,11 @@ where
         // This covers EOF, connector failure and unwind as well as explicit stop.
         // Resolve library waiters before canceling the RPC task that owns them.
         if !self.connection_status.closed() && !self.connection_status.errored() {
-            let error = self
-                .rejected_frame
-                .clone()
-                .or_else(|| self.frames.poison())
-                .unwrap_or_else(|| io::Error::from(io::ErrorKind::ConnectionAborted).into());
-            self.channels.set_connection_error(error);
+            if let Some(error) = self.rejected_frame.clone().or_else(|| self.frames.poison()) {
+                self.channels.set_connection_error(error);
+            } else {
+                self.channels.stop_supplied_driver();
+            }
         }
         // A failed/aborted write can stop the RPC task before its completion
         // future runs. The physical loop has ended now, so release the same

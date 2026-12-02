@@ -61,7 +61,8 @@ impl ConnectionProperties {
     /// Observe the selected connection error before native state and
     /// pending operations expose it. The observer runs synchronously on
     /// the native shutdown path and must return without blocking or
-    /// calling back into lapin.
+    /// calling back into lapin. A supplied driver's local stop fallback only
+    /// releases native waiters. An already selected error remains observable.
     ///
     /// Panics if configured twice.
     #[must_use]
