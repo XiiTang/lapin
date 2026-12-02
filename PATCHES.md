@@ -1960,9 +1960,21 @@ and pending operation failures are visible. Existing frame rejection and
 broker Close selection stay in place. The callback performs no native writes.
 
 The ordinary native event queue still holds 64 events and one waiting event.
-A terminal error may be copied to the event stream when there is room. There
-is no synthetic event-queue error or extra RPC submission if that copy cannot
-fit. The selected error remains available through `ConnectionStatus::error`.
+Two end paths can submit an optional `Event::Error` independently of the
+reader. `Channels::apply_connection_error` copies the selected physical error.
+The peer-reply worker's `Channel::on_channel_close_ok_sent` copies an errored
+broker Channel.Close after admitting its CloseOk. `EventsSender::send` can omit
+either copy when the FIFO is full or an ordinary event is already held.
+There is no synthetic event-queue error or extra RPC submission. The physical
+error remains available through `ConnectionStatus::error`. A channel's
+`RemoteCloseObserver` sees the actual close during native receive, and the
+peer-reply worker owns the CloseOk independently of notification admission.
+
+Boundless's
+`protocols::amqp::tests::a_full_native_event_queue_can_omit_the_notice_of_a_peer_channel_close`
+fills the native FIFO and verifies the wire CloseOk, the retained peer error
+on the affected channel, the next observation after the accepted prefix,
+and new channel work on the same physical connection.
 
 Regression coverage lives in
 `internal_rpc::tests::applied_failure_bypasses_a_full_event_queue_before_native_refusals`
