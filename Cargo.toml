@@ -14,7 +14,6 @@ build = "build.rs"
 rust-version = "1.89.0"
 
 [features]
-features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync", "test-util"]
 default                   = ["rustls", "default-runtime"]
 default-runtime           = ["tokio"]
 
