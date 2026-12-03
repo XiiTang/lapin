@@ -1,9 +1,9 @@
 use crate::{
-    BasicProperties, Error,
-    consumer::Consumer,
-    message::Delivery,
+    Error, ErrorKind, Result,
+    consumer::{CancelExchange, Consumer},
+    limits::ConsumerSlot,
     shared::SharedRwLock,
-    types::{PayloadSize, ShortString},
+    types::ShortString,
 };
 use std::{
     borrow::Borrow,
@@ -13,102 +13,123 @@ use std::{
     sync::{RwLockReadGuard, RwLockWriteGuard},
 };
 
-type Inner = HashMap<ShortString, Consumer>;
+/// A registered consumer and its place in the connection's consumer limit,
+/// which this entry alone owns: handle clones given to the caller hold none.
+struct Registered {
+    consumer: Consumer,
+    _slot: Option<ConsumerSlot>,
+}
+
+impl fmt::Debug for Registered {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.consumer.fmt(f)
+    }
+}
+
+type Inner = HashMap<ShortString, Registered>;
 
 #[derive(Clone, Default)]
 pub(crate) struct Consumers(SharedRwLock<Inner>);
 
 impl Consumers {
-    pub(crate) fn register(&self, tag: ShortString, consumer: Consumer) {
-        self.write().insert(tag, consumer);
+    pub(crate) fn register(
+        &self,
+        tag: ShortString,
+        consumer: Consumer,
+        slot: Option<ConsumerSlot>,
+    ) {
+        self.write().insert(
+            tag,
+            Registered {
+                consumer,
+                _slot: slot,
+            },
+        );
     }
 
     pub(crate) fn deregister<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)
     where
         ShortString: Borrow<S>,
     {
-        if let Some(consumer) = self.write().remove(consumer_tag) {
-            consumer.cancel();
+        let mut entries = self.write();
+        if let Some(registered) = entries.get(consumer_tag) {
+            registered.consumer.cancel_by_peer();
+            entries.remove(consumer_tag);
         }
     }
 
-    pub(crate) fn start_cancel_one<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)
-    where
-        ShortString: Borrow<S>,
-    {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.start_cancel();
-        }
+    pub(crate) fn get(&self, tag: &ShortString) -> Option<Consumer> {
+        self.read().get(tag).map(|entry| entry.consumer.clone())
     }
 
-    pub(crate) fn start_delivery<S: Hash + Eq + ?Sized, F: FnOnce() -> Delivery>(
+    /// Admit an exchange or join the original one, independently of tag reuse.
+    /// The wire callback can complete synchronously and never enters this registry.
+    pub(crate) fn cancel_exact(
         &self,
-        consumer_tag: &S,
-        message: F,
-    ) where
-        ShortString: Borrow<S>,
-    {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.start_new_delivery(message());
+        consumer: &Consumer,
+        dispatch: impl FnOnce(Consumer, CancelExchange),
+    ) -> Result<Option<CancelExchange>> {
+        let entries = self.write();
+        if let Some(exchange) = consumer.cancel_exchange() {
+            return Ok(Some(exchange));
         }
+        if consumer.retired_before_cancel() {
+            return Ok(None);
+        }
+        let entry = entries
+            .get(&consumer.tag())
+            .filter(|entry| entry.consumer == *consumer)
+            .ok_or_else(|| Error::from(ErrorKind::StaleGeneration))?;
+        let exchange = CancelExchange::default();
+        entry.consumer.start_cancel_exchange(exchange.clone());
+        dispatch(entry.consumer.clone(), exchange.clone());
+        Ok(Some(exchange))
     }
 
-    pub(crate) fn handle_content_header_frame<S: Hash + Eq + ?Sized>(
-        &self,
-        consumer_tag: &S,
-        size: PayloadSize,
-        properties: BasicProperties,
-    ) where
-        ShortString: Borrow<S>,
-    {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.handle_content_header_frame(size, properties);
-        }
-    }
-
-    pub(crate) fn handle_body_frame<S: Hash + Eq + ?Sized>(
-        &self,
-        consumer_tag: &S,
-        remaining_size: PayloadSize,
-        payload: Vec<u8>,
-    ) where
-        ShortString: Borrow<S>,
-    {
-        if let Some(consumer) = self.read().get(consumer_tag) {
-            consumer.handle_body_frame(remaining_size, payload);
+    pub(crate) fn finish_cancel(&self, tag: &ShortString, target: Option<&Consumer>) {
+        let mut entries = self.write();
+        if let Some(entry) = entries
+            .get(tag)
+            .filter(|entry| Some(&entry.consumer) == target)
+        {
+            entry.consumer.cancel();
+            entries.remove(tag);
         }
     }
 
     pub(crate) fn drop_prefetched_messages(&self) {
-        for consumer in self.read().values() {
-            consumer.drop_prefetched_messages();
+        for registered in self.read().values() {
+            registered.consumer.drop_prefetched_messages();
         }
     }
 
     pub(crate) fn start_cancel(&self) {
-        for consumer in self.read().values() {
-            consumer.start_cancel();
+        for registered in self.read().values() {
+            registered.consumer.start_cancel();
         }
     }
 
     pub(crate) fn cancel(&self) {
-        for (_, consumer) in self.write().drain() {
-            consumer.cancel();
+        for (_, registered) in self.write().drain() {
+            registered.consumer.cancel();
         }
     }
 
     pub(crate) fn error(&self, error: Error, recover: bool) {
-        for (_, consumer) in self.write().drain() {
+        for (_, registered) in self.write().drain() {
             if recover {
-                consumer.send_error(error.clone());
+                registered.consumer.send_error(error.clone());
             } else {
-                consumer.set_error(error.clone());
+                registered.consumer.set_error(error.clone());
             }
         }
     }
 
     pub(crate) fn topology(&self) -> Vec<Consumer> {
-        self.read().values().cloned().collect()
+        self.read()
+            .values()
+            .map(|registered| registered.consumer.clone())
+            .collect()
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Inner> {

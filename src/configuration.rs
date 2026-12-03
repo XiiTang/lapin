@@ -1,7 +1,7 @@
 use crate::{
     ConnectionProperties, Error,
     auth::{AuthProvider, DefaultAuthProvider},
-    protocol,
+    connection_properties::ConnectionErrorObserver,
     types::{ChannelId, FieldTable, FrameSize, Heartbeat, ShortString},
     uri::AMQPUri,
 };
@@ -17,6 +17,8 @@ use std::{
 ///
 /// [`Connection::configuration`]: crate::Connection::configuration
 pub struct Configuration {
+    pub(crate) connection_error_observer: Option<Arc<ConnectionErrorObserver>>,
+    connection_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
     pub(crate) amqp_client_properties: FieldTable,
     pub(crate) amqp_locale: ShortString,
     pub(crate) auth_provider: Arc<dyn AuthProvider>,
@@ -25,11 +27,11 @@ pub struct Configuration {
     pub(crate) auto_recover: bool,
 }
 
-// A zero URI frame_max means no requested cap. Keep that case bounded so a
-// broker's unlimited offer cannot make an untrusted frame allocate gigabytes.
-pub(crate) const DEFAULT_FRAME_MAX: FrameSize = 16 * 1024 * 1024;
-
 impl Configuration {
+    pub(crate) fn connection_close_observer(&self) -> Option<Arc<dyn crate::RemoteCloseObserver>> {
+        self.connection_close_observer.clone()
+    }
+
     pub(crate) fn new(uri: &AMQPUri, options: ConnectionProperties) -> Self {
         let ConnectionProperties {
             locale,
@@ -40,11 +42,17 @@ impl Configuration {
             ..
         } = options;
         Self {
+            connection_error_observer: options.connection_error_observer,
+            connection_close_observer: options.remote_close_observer,
             amqp_client_properties: client_properties,
             amqp_locale: locale,
             auth_provider: auth_provider.unwrap_or_else(|| Arc::new(DefaultAuthProvider::new(uri))),
             backoff,
-            negotiated_config: NegotiatedConfig::new(uri),
+            negotiated_config: NegotiatedConfig::new(
+                uri,
+                options.receive_limits,
+                options.collect_topology,
+            ),
             auto_recover,
         }
     }
@@ -75,6 +83,8 @@ impl Configuration {
 impl Clone for Configuration {
     fn clone(&self) -> Self {
         Self {
+            connection_error_observer: self.connection_error_observer.clone(),
+            connection_close_observer: self.connection_close_observer.clone(),
             amqp_client_properties: self.amqp_client_properties.clone(),
             amqp_locale: self.amqp_locale.clone(),
             auth_provider: self.auth_provider.clone(),
@@ -87,35 +97,59 @@ impl Clone for Configuration {
 
 impl fmt::Debug for Configuration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&self.negotiated_config, f)
+        f.debug_struct("Configuration")
+            .field(
+                "connection_error_observer",
+                &self.connection_error_observer.is_some(),
+            )
+            .field("negotiated_config", &self.negotiated_config)
+            .field(
+                "connection_close_observer",
+                &self.connection_close_observer.is_some(),
+            )
+            .finish()
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct NegotiatedConfig {
     inner: Arc<RwLock<Inner>>,
+    pub(crate) budget: Option<crate::limits::Budget>,
+    pub(crate) collect_topology: bool,
+    pub(crate) consumer_slots: crate::limits::ConsumerSlots,
+    /// The receive and send buffer capacities the I/O loop last set.
+    #[cfg(test)]
+    pub(crate) buffer_capacity: Arc<[std::sync::atomic::AtomicUsize; 2]>,
 }
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct RecoveryConfig(pub(crate) bool);
 
 struct Inner {
-    requested_channel_max: ChannelId,
-    requested_frame_max: FrameSize,
-    requested_heartbeat: Heartbeat,
     channel_max: ChannelId,
     frame_max: FrameSize,
     heartbeat: Heartbeat,
 }
 
+/// AMQP 0-9-1's frame-min-size. amq-protocol's generated `FRAME_MIN_SIZE`
+/// is 8192; the specification, amqplib and amqp091-go use 4096, and a
+/// negotiated value below 8192 is the wire limit both sides keep. A
+/// nonzero proposal below it is raised to it.
+const FRAME_MIN_0_9_1: FrameSize = 4096;
+
 impl NegotiatedConfig {
-    fn new(uri: &AMQPUri) -> Self {
+    fn new(uri: &AMQPUri, limits: Option<crate::ReceiveLimits>, collect_topology: bool) -> Self {
         Self {
+            collect_topology,
+            budget: limits.map(crate::limits::Budget::new),
+            consumer_slots: Default::default(),
+            #[cfg(test)]
+            buffer_capacity: Default::default(),
             inner: Arc::new(RwLock::new(Inner {
-                requested_channel_max: uri.query.channel_max.unwrap_or_default(),
-                requested_frame_max: uri.query.frame_max.unwrap_or_default(),
-                requested_heartbeat: uri.query.heartbeat.unwrap_or_default(),
-                frame_max: uri.query.frame_max.unwrap_or_default(),
+                frame_max: match uri.query.frame_max.unwrap_or_default() {
+                    0 => 0,
+                    proposal => std::cmp::max(proposal, FRAME_MIN_0_9_1),
+                },
                 channel_max: uri.query.channel_max.unwrap_or_default(),
                 heartbeat: uri.query.heartbeat.unwrap_or_default(),
             })),
@@ -126,7 +160,6 @@ impl NegotiatedConfig {
         self.read_inner().channel_max
     }
 
-    #[cfg(test)]
     pub(crate) fn set_channel_max(&self, channel_max: ChannelId) {
         self.write_inner().channel_max = channel_max;
     }
@@ -135,39 +168,25 @@ impl NegotiatedConfig {
         self.read_inner().frame_max
     }
 
-    pub(crate) fn pre_tune_frame_max(&self) -> FrameSize {
-        self.read_inner().requested_frame_max.max(DEFAULT_FRAME_MAX)
+    /// The largest whole frame either side may send or receive now:
+    /// `max(4096, frame_max)`. Before Tune `frame_max` is the proposal (0
+    /// when omitted, so the protocol minimum); from Tune on it is the
+    /// negotiated value TuneOk sends, already at least 4096. Every frame
+    /// size check, body fragmentation and buffer growth reads this.
+    pub(crate) fn frame_ceiling(&self) -> u64 {
+        u64::from(std::cmp::max(FRAME_MIN_0_9_1, self.frame_max()))
+    }
+
+    pub(crate) fn set_frame_max(&self, frame_max: FrameSize) {
+        self.write_inner().frame_max = std::cmp::max(frame_max, FRAME_MIN_0_9_1);
     }
 
     pub(crate) fn heartbeat(&self) -> Heartbeat {
         self.read_inner().heartbeat
     }
 
-    pub(crate) fn negotiate(
-        &self,
-        channel_max: ChannelId,
-        frame_max: FrameSize,
-        heartbeat: Heartbeat,
-    ) {
-        let mut inner = self.write_inner();
-        inner.channel_max = match (inner.requested_channel_max, channel_max) {
-            (0, 0) => ChannelId::MAX,
-            (0, server) => server,
-            (client, 0) => client,
-            (client, server) => client.min(server),
-        };
-        inner.frame_max = match (inner.requested_frame_max, frame_max) {
-            (0, 0) => DEFAULT_FRAME_MAX,
-            (0, server) => server.min(DEFAULT_FRAME_MAX),
-            (client, 0) => client,
-            (client, server) => client.min(server),
-        }
-        .max(protocol::constants::FRAME_MIN_SIZE);
-        inner.heartbeat = match (inner.requested_heartbeat, heartbeat) {
-            (0, server) => server,
-            (client, 0) => client,
-            (client, server) => client.min(server),
-        };
+    pub(crate) fn set_heartbeat(&self, heartbeat: Heartbeat) {
+        self.write_inner().heartbeat = heartbeat;
     }
 
     fn read_inner(&self) -> RwLockReadGuard<'_, Inner> {
@@ -193,31 +212,5 @@ impl fmt::Debug for NegotiatedConfig {
 impl RecoveryConfig {
     pub(crate) fn can_recover(&self, error: &Error) -> bool {
         self.0 && error.can_be_recovered()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_negotiates_against_uri_limits_not_previous_broker() {
-        let default = NegotiatedConfig::new(&AMQPUri::default());
-        default.negotiate(1, 4096, 5);
-        default.negotiate(100, 65536, 20);
-        assert_eq!(default.channel_max(), 100);
-        assert_eq!(default.frame_max(), 65536);
-        assert_eq!(default.heartbeat(), 20);
-
-        let mut uri = AMQPUri::default();
-        uri.query.channel_max = Some(10);
-        uri.query.frame_max = Some(8192);
-        uri.query.heartbeat = Some(10);
-        let capped = NegotiatedConfig::new(&uri);
-        capped.negotiate(1, 4096, 5);
-        capped.negotiate(100, 65536, 20);
-        assert_eq!(capped.channel_max(), 10);
-        assert_eq!(capped.frame_max(), 8192);
-        assert_eq!(capped.heartbeat(), 10);
     }
 }

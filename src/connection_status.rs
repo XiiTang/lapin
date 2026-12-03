@@ -1,7 +1,13 @@
-use crate::{Error, ErrorKind, Result, types::ShortString, uri::AMQPUri};
+use crate::error::ReceivedClose;
+use crate::{
+    Error, ErrorKind, Result,
+    connection_step::{HandshakeResolver, WeakHandshakeResolver},
+    types::ShortString,
+    uri::AMQPUri,
+};
 use std::{
     fmt,
-    sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 /// Shared, cheaply cloneable view of a connection's current state.
@@ -18,7 +24,51 @@ impl ConnectionStatus {
             vhost: uri.vhost.as_str().into(),
             username: uri.authority.userinfo.username.clone(),
             state: RwLock::new(StateInner::default()),
+            shutdown: Mutex::new(()),
         }))
+    }
+
+    // Serializes receive admission with shutdown effects, including driver stop.
+    // Acquire before any channel lock; never hold a channel lock on entry.
+    pub(crate) fn shutdown_guard(&self) -> MutexGuard<'_, ()> {
+        self.0.shutdown.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Selects a frame rejection as this connection's end, unless one is
+    /// already selected or the connection is over.
+    pub(crate) fn admit_rejection(&self, error: Error) -> bool {
+        let mut inner = self.write();
+        if inner.rejection.is_some()
+            || inner.error.is_some()
+            || matches!(
+                inner.state,
+                ConnectionState::Closed | ConnectionState::Error
+            )
+        {
+            return false;
+        }
+        inner.error = Some(error.clone());
+        inner.rejection = Some(error);
+        true
+    }
+
+    pub(crate) fn rejection(&self) -> Option<Error> {
+        self.read().rejection.clone()
+    }
+
+    pub(crate) fn set_handshake(&self, resolver: &HandshakeResolver) {
+        self.write().handshake = resolver.downgrade();
+    }
+
+    pub(crate) fn reject_handshake(&self, error: Error) {
+        let handshake = self.read().handshake.upgrade();
+        if let Some(handshake) = handshake {
+            handshake.reject(error);
+        }
+    }
+
+    pub(crate) fn defer_handshake_close(&self, error: Error) -> Option<HandshakeResolver> {
+        self.read().handshake.defer_close(error)
     }
 
     pub(crate) fn state(&self) -> ConnectionState {
@@ -28,6 +78,29 @@ impl ConnectionStatus {
     pub(crate) fn set_state(&self, state: ConnectionState) -> ConnectionState {
         let mut inner = self.write();
         std::mem::replace(&mut inner.state, state)
+    }
+
+    /// Selects `error` as this connection's end where it is raised, unless
+    /// one is already selected, and returns the selected end. Callers hold
+    /// the shutdown guard, which frame dispatch also holds, so no frame is
+    /// dispatched between a selection and the dispatch check that follows.
+    pub(crate) fn select_end(&self, error: Error) -> Error {
+        self.write().error.get_or_insert(error).clone()
+    }
+
+    /// The error selected as this connection's end, if any: the first of a
+    /// frame rejection, an accepted peer Close, the peer-reply limit
+    /// selected while the frame that raised it is dispatched (and applied
+    /// later on the RPC worker), or an error applied before the transition
+    /// into [`ConnectionState::Error`]. The selected error is available even
+    /// when a full event queue omits its notification. Native completions
+    /// still pending when the end is applied
+    /// are answered with it; a write the socket accepts between selection
+    /// and application completes as written. No frame is dispatched once it
+    /// is selected.
+    #[must_use]
+    pub fn error(&self) -> Option<Error> {
+        self.read().error.clone()
     }
 
     pub(crate) fn set_connecting(&self) -> Result<()> {
@@ -58,7 +131,9 @@ impl ConnectionStatus {
         self.write().blocked = false;
     }
 
-    /// Returns `true` if the broker has issued a `Connection.Blocked` notice.
+    /// Returns `true` while writes are held by the broker's `Connection.Blocked`.
+    /// A peer's closing handshake or a local protocol violation releases this
+    /// hold for its mandatory CloseOk or Close.
     #[must_use]
     pub fn blocked(&self) -> bool {
         self.read().blocked
@@ -72,9 +147,33 @@ impl ConnectionStatus {
 
     pub(crate) fn ensure_connected(&self) -> Result<()> {
         if !self.connected() {
-            return Err(ErrorKind::InvalidConnectionState(self.state()).into());
+            return Err(self.state_error());
         }
         Ok(())
+    }
+
+    pub(crate) fn state_error(&self) -> Error {
+        let inner = self.read();
+        Error::from(ErrorKind::InvalidConnectionState(inner.state))
+            .with_remote_close(inner.remote_close.clone())
+    }
+
+    pub(crate) fn set_remote_close(&self, close: Arc<ReceivedClose>) -> Arc<ReceivedClose> {
+        self.write().remote_close.get_or_insert(close).clone()
+    }
+
+    // An invalid channel Close can end the connection too. Retain its facts
+    // at the terminal boundary without inferring its scope from the error kind.
+    pub(crate) fn retain_remote_close(&self, error: Error) -> Error {
+        let mut inner = self.write();
+        if inner.remote_close.is_none() {
+            inner.remote_close = error.remote_close_shared();
+        }
+        error.with_remote_close(inner.remote_close.clone())
+    }
+
+    pub(crate) fn remote_close(&self) -> Option<Arc<ReceivedClose>> {
+        self.read().remote_close.clone()
     }
 
     /// Returns `true` if the connection is in [`ConnectionState::Connecting`].
@@ -112,12 +211,7 @@ impl ConnectionStatus {
     }
 
     pub(crate) fn auto_close(&self) -> bool {
-        [
-            ConnectionState::Connecting,
-            ConnectionState::Connected,
-            ConnectionState::Reconnecting,
-        ]
-        .contains(&self.state())
+        [ConnectionState::Connecting, ConnectionState::Connected].contains(&self.state())
     }
 
     fn read(&self) -> RwLockReadGuard<'_, StateInner> {
@@ -168,6 +262,7 @@ struct Inner {
     vhost: ShortString,
     username: String,
     state: RwLock<StateInner>,
+    shutdown: Mutex<()>,
 }
 
 impl Default for Inner {
@@ -176,36 +271,68 @@ impl Default for Inner {
             vhost: "/".into(),
             username: "guest".into(),
             state: RwLock::new(StateInner::default()),
+            shutdown: Mutex::new(()),
         }
     }
 }
 
 #[derive(Default)]
 struct StateInner {
+    handshake: WeakHandshakeResolver,
     state: ConnectionState,
     blocked: bool,
     poison: Option<Error>,
+    rejection: Option<Error>,
+    remote_close: Option<Arc<ReceivedClose>>,
+    error: Option<Error>,
 }
 
 impl StateInner {
     fn set_connecting(&mut self) -> Result<()> {
-        if matches!(
-            self.state,
-            ConnectionState::Closing | ConnectionState::Closed | ConnectionState::Error
-        ) {
-            return Err(ErrorKind::InvalidConnectionState(self.state).into());
-        }
+        self.remote_close = None;
+        self.error = None;
         self.state = ConnectionState::Connecting;
         self.poison.take().map(Err).unwrap_or(Ok(()))
     }
 
     fn set_reconnecting(&mut self) {
         let _ = self.poison.take();
+        self.rejection = None;
+        self.error = None;
         self.state = ConnectionState::Reconnecting;
         self.blocked = false;
     }
 
     fn poison(&mut self, err: Error) {
         self.poison = Some(err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_selected_error_is_released_on_reconnect() {
+        let status = ConnectionStatus::default();
+        status.set_state(ConnectionState::Connected);
+        assert!(status.error().is_none());
+        let first = Error::from(ErrorKind::MissingHeartbeatError);
+        let second = Error::from(ErrorKind::ChannelsLimitReached);
+        status.select_end(first);
+        status.set_state(ConnectionState::Error);
+        assert!(matches!(
+            status.error().unwrap().kind(),
+            ErrorKind::MissingHeartbeatError
+        ));
+        assert!(status.errored());
+        // A new generation records its own first error.
+        status.set_reconnecting();
+        assert!(status.error().is_none());
+        status.select_end(second);
+        assert!(matches!(
+            status.error().unwrap().kind(),
+            ErrorKind::ChannelsLimitReached
+        ));
     }
 }

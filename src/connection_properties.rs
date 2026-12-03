@@ -6,6 +6,8 @@ use backon::ExponentialBuilder;
 use std::fmt;
 use std::sync::Arc;
 
+pub(crate) type ConnectionErrorObserver = dyn Fn(&crate::Error) + Send + Sync;
+
 /// Configuration for establishing a [`Connection`] to the broker.
 ///
 /// Build one with [`Default::default`] and then chain the `with_*` / `enable_*`
@@ -26,28 +28,90 @@ use std::sync::Arc;
 /// [`Connection`]: crate::Connection
 #[derive(Clone)]
 pub struct ConnectionProperties {
+    pub(crate) connection_error_observer: Option<Arc<ConnectionErrorObserver>>,
+    pub(crate) remote_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
     pub(crate) locale: ShortString,
     pub(crate) client_properties: FieldTable,
     pub(crate) auth_provider: Option<Arc<dyn AuthProvider>>,
     pub(crate) backoff: ExponentialBuilder,
     pub(crate) auto_recover: bool,
     backoff_configured: bool,
+    pub(crate) receive_limits: Option<crate::ReceiveLimits>,
+    pub(crate) collect_topology: bool,
 }
 
 impl Default for ConnectionProperties {
     fn default() -> Self {
         Self {
+            connection_error_observer: None,
+            remote_close_observer: None,
             locale: "en_US".into(),
             client_properties: FieldTable::default(),
             auth_provider: None,
             backoff: ExponentialBuilder::default().with_max_times(0 /* no retry by default */),
             auto_recover: false,
             backoff_configured: false,
+            receive_limits: None,
+            collect_topology: true,
         }
     }
 }
 
 impl ConnectionProperties {
+    /// Observe the selected connection error before native state and
+    /// pending operations expose it. The observer runs synchronously on
+    /// the native shutdown path and must return without blocking or
+    /// calling back into lapin. A supplied driver's local stop fallback only
+    /// releases native waiters. An already selected error remains observable.
+    ///
+    /// Panics if configured twice.
+    #[must_use]
+    pub fn with_connection_error_observer(
+        mut self,
+        observer: impl Fn(&crate::Error) + Send + Sync + 'static,
+    ) -> Self {
+        assert!(
+            self.connection_error_observer.is_none(),
+            "configure connection error observer once"
+        );
+        self.connection_error_observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Observe actual connection Close methods before native teardown.
+    /// Panics if configured twice; the observer is immutable after construction.
+    #[must_use]
+    pub fn with_remote_close_observer(
+        mut self,
+        observer: Arc<dyn crate::RemoteCloseObserver>,
+    ) -> Self {
+        assert!(
+            self.remote_close_observer.is_none(),
+            "configure Close observer once"
+        );
+        self.remote_close_observer = Some(observer);
+        self
+    }
+
+    /// Collect exchange and queue declarations and bindings for recovery (default: `true`).
+    ///
+    /// When `false`, the registry retains no exchange or queue topology, even if
+    /// automatic recovery is enabled. Recovery then restores no exchanges, queues
+    /// or bindings. Returned queue facts and live consumer routing remain available;
+    /// consumer recovery remains available when automatic recovery is enabled.
+    #[must_use]
+    pub fn with_topology_collection(mut self, enabled: bool) -> Self {
+        self.collect_topology = enabled;
+        self
+    }
+
+    /// Bound all retained deliveries before allocating their bodies.
+    #[must_use]
+    pub fn with_receive_limits(mut self, limits: crate::ReceiveLimits) -> Self {
+        self.receive_limits = Some(limits);
+        self
+    }
+
     /// Override the AMQP locale sent to the server (default: `"en_US"`).
     #[must_use]
     pub fn with_locale(mut self, locale: ShortString) -> Self {
@@ -135,10 +199,50 @@ impl ConnectionProperties {
 impl fmt::Debug for ConnectionProperties {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ConnectionProperties")
+            .field(
+                "connection_error_observer",
+                &self.connection_error_observer.is_some(),
+            )
+            .field(
+                "remote_close_observer",
+                &self.remote_close_observer.is_some(),
+            )
             .field("locale", &self.locale)
             .field("client_properties", &self.client_properties)
             .field("backoff", &self.backoff)
             .field("auto_recover", &self.auto_recover)
+            .field("collect_topology", &self.collect_topology)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use backon::BackoffBuilder;
+
+    #[test]
+    fn upstream_recovery_is_opt_in_and_preserves_explicit_backoff() {
+        let defaults = ConnectionProperties::default();
+        assert!(!defaults.auto_recover);
+        assert!(defaults.collect_topology);
+        assert_eq!(defaults.backoff.build().count(), 0);
+        let enabled = defaults.enable_auto_recover();
+        assert!(enabled.auto_recover);
+        assert_eq!(enabled.backoff.build().count(), 16);
+        for configured in [
+            ConnectionProperties::default()
+                .with_backoff(ExponentialBuilder::default().with_max_times(2))
+                .enable_auto_recover(),
+            ConnectionProperties::default()
+                .configure_backoff(|b| b.with_max_times(2))
+                .enable_auto_recover(),
+            ConnectionProperties::default()
+                .enable_auto_recover()
+                .configure_backoff(|b| b.with_max_times(2)),
+        ] {
+            assert!(configured.auto_recover);
+            assert_eq!(configured.backoff.build().count(), 2);
+        }
     }
 }

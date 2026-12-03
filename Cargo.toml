@@ -14,6 +14,7 @@ build = "build.rs"
 rust-version = "1.89.0"
 
 [features]
+features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync", "test-util"]
 default                   = ["rustls", "default-runtime"]
 default-runtime           = ["tokio"]
 
@@ -47,6 +48,7 @@ version = "^1.0.50"
 optional = true
 
 [dependencies]
+zeroize = "1.9"
 async-trait = "^0.1.89"
 cfg-if = "^1.0"
 event-listener = "^5.0"
@@ -54,7 +56,8 @@ futures-core = "^0.3.31"
 futures-io = "^0.3.31"
 
 [dependencies.amq-protocol]
-version = "^10.7"
+git = "https://github.com/XiiTang/amq-protocol"
+rev = "5222cae3d30d007aeca23f70418fc77055055cc3"
 default-features = false
 
 [dependencies.async-rs]

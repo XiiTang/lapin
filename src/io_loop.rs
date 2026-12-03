@@ -1,14 +1,13 @@
 use crate::{
-    AsyncTcpStream, ConnectionState, ConnectionStatus, Error, ErrorKind, Result,
-    buffer::{Buffer, FRAME_OVERHEAD},
+    ConnectionState, ConnectionStatus, Error, ErrorKind, Result,
+    buffer::Buffer,
     channels::Channels,
     configuration::NegotiatedConfig,
     frames::{FrameSending, Frames},
     heartbeat::Heartbeat,
     internal_rpc::InternalRPCHandle,
     killswitch::KillSwitch,
-    protocol::{AMQPError, AMQPHardError},
-    runtime,
+    protocol,
     socket_state::SocketState,
     thread::JoinHandle,
     types::FrameSize,
@@ -29,10 +28,6 @@ use std::{
 };
 use tracing::{Level, debug, error, trace};
 
-const INITIAL_BUFFER_SIZE: usize = 64 * 1024;
-/// How often connecting and throttling check whether the connection is shutting down.
-const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
-
 #[derive(Debug, PartialEq)]
 enum Status {
     Initial,
@@ -42,10 +37,8 @@ enum Status {
 
 pub(crate) struct IoLoop<
     RK: RuntimeKit + Clone + Send + 'static,
-    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<AsyncTcpStream<<RK as Reactor>::TcpStream>>
-        + Send
-        + Sync
-        + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
 > {
     connection_status: ConnectionStatus,
     configuration: NegotiatedConfig,
@@ -65,16 +58,22 @@ pub(crate) struct IoLoop<
     serialized_frames: VecDeque<(FrameSize, FrameSending)>,
     half_closed: bool,
     first_connection: bool,
-    handshake_done: bool,
+    rejected_frame: Option<Error>,
+    force_stop: KillSwitch,
+    /// A content header whose body found no room in the receive budget:
+    /// dispatched once a release makes room, and nothing is read or parsed
+    /// behind it until then.
+    held_frame: Option<AMQPFrame>,
+    /// Reading is paused for a held header or a held event, as the
+    /// heartbeat last learned.
+    reading_paused: bool,
 }
 
 impl<
     RK: RuntimeKit + Clone + Send + 'static,
-    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<AsyncTcpStream<<RK as Reactor>::TcpStream>>
-        + Send
-        + Sync
-        + 'static,
-> IoLoop<RK, C>
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
+> IoLoop<RK, S, C>
 {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -89,10 +88,18 @@ impl<
         connect: C,
         uri: AMQPUri,
         backoff: ExponentialBuilder,
+        force_stop: KillSwitch,
     ) -> Self {
+        // Both buffers start at the protocol's minimum frame size and grow
+        // only to an actual frame: the frame ceiling bounds them, it never
+        // sizes them.
+        let initial = protocol::constants::FRAME_MIN_SIZE as usize;
         let global_backoff = backoff.build();
+        if let Some(budget) = &configuration.budget {
+            budget.bind(socket_state.handle());
+        }
 
-        Self {
+        let io_loop = Self {
             connection_status,
             configuration,
             channels,
@@ -106,50 +113,50 @@ impl<
             backoff,
             global_backoff,
             status: Status::Initial,
-            receive_buffer: Buffer::with_capacity(INITIAL_BUFFER_SIZE),
-            send_buffer: Buffer::with_capacity(INITIAL_BUFFER_SIZE),
+            receive_buffer: Buffer::with_capacity(initial),
+            send_buffer: Buffer::with_capacity(initial),
             serialized_frames: VecDeque::default(),
             half_closed: false,
             first_connection: true,
-            handshake_done: false,
-        }
+            rejected_frame: None,
+            force_stop,
+            held_frame: None,
+            reading_paused: false,
+        };
+        io_loop.record_buffers();
+        io_loop
     }
 
     fn reset(&mut self) {
         self.status = Status::Initial;
-        self.handshake_done = false;
+        self.rejected_frame = None;
+        self.held_frame = None;
+        self.update_pause();
         self.receive_buffer.reset();
         self.send_buffer.reset();
         self.socket_state.reset();
     }
 
-    fn finish_handshake(&mut self) {
-        // OpenOk can wake a caller that closes before this IO epilogue runs.
-        // The transport still completed its handshake and must service Close.
+    fn finish_setup(&mut self) -> Result<bool> {
         if self.connection_status.connected() {
+            self.record_buffers();
             let heartbeat = self.configuration.heartbeat();
             if heartbeat != 0 {
                 let heartbeat = Duration::from_millis(u64::from(heartbeat) * 500); // * 1000 (ms) / 2 (half the negotiated timeout)
                 self.internal_rpc.start_heartbeat(heartbeat);
             }
-            self.internal_rpc.start_secret_update();
+            self.status = Status::Connected;
+            self.global_backoff = self.backoff.build();
+            self.first_connection = false;
         }
-        self.status = Status::Connected;
-        self.handshake_done = true;
-        self.global_backoff = self.backoff.build();
-        self.first_connection = false;
+        Ok(true)
     }
 
-    fn ensure_setup(&mut self) -> bool {
+    fn ensure_setup(&mut self) -> Result<bool> {
         match self.status {
-            Status::Initial => {
-                if self.connection_status.connected() {
-                    self.finish_handshake();
-                }
-                true
-            }
-            Status::Connected => true,
-            Status::Stop => false,
+            Status::Initial => self.finish_setup(),
+            Status::Connected => Ok(true),
+            Status::Stop => Ok(false),
         }
     }
 
@@ -160,26 +167,110 @@ impl<
     }
 
     fn can_write(&mut self) -> bool {
-        self.socket_state.writable()
-            && !self.connection_status.blocked()
-            && (self.send_buffer.available_data() > 0 || self.frames.has_ready())
+        self.socket_state.writable() && self.has_data() && !self.connection_status.blocked()
     }
 
     fn can_read(&mut self) -> bool {
-        self.socket_state.readable() && self.receive_buffer.available_space() > 0
+        if !self.paused() {
+            self.grow_for_next_frame();
+        }
+        !self.paused() && self.socket_state.readable() && self.receive_buffer.available_space() > 0
+    }
+
+    /// The whole size a frame prefix advertises, once its 7 bytes are here.
+    fn next_frame_size(&self) -> Option<u64> {
+        let context = self.receive_buffer.parsing_context();
+        let header: Vec<u8> = context.iter().take(7).copied().collect();
+        (header.len() == 7 && header[0] != b'A').then(|| {
+            u64::from(u32::from_be_bytes([
+                header[3], header[4], header[5], header[6],
+            ])) + 8
+        })
+    }
+
+    /// A full receive buffer holding the start of a frame larger than itself
+    /// grows to exactly that frame, once its prefix is within the frame
+    /// ceiling. A prefix above the ceiling is refused by `parse`.
+    fn grow_for_next_frame(&mut self) {
+        if self.receive_buffer.available_space() > 0 {
+            return;
+        }
+        if let Some(size) = self.next_frame_size()
+            && size <= self.configuration.frame_ceiling()
+            && size > self.receive_buffer.capacity() as u64
+        {
+            self.receive_buffer.grow(size as usize);
+            self.record_buffers();
+        }
+    }
+
+    fn record_buffers(&self) {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering;
+            let [receive, send] = &*self.configuration.buffer_capacity;
+            receive.store(self.receive_buffer.capacity(), Ordering::Release);
+            send.store(self.send_buffer.capacity(), Ordering::Release);
+        }
     }
 
     fn can_parse(&self) -> bool {
-        self.receive_buffer.available_data() > 0
+        !self.paused() && self.receive_buffer.available_data() > 0
     }
 
-    fn frame_limit(&self) -> usize {
-        // The negotiated limit applies once this transport completed its
-        // handshake, even once it stops.
-        if !self.handshake_done {
-            self.configuration.pre_tune_frame_max() as usize
-        } else {
-            self.configuration.frame_max() as usize
+    /// A held header or a held event waits for room: the peer's input
+    /// behind it stays unread until the program reads (Boundless ADR-0192).
+    fn paused(&self) -> bool {
+        self.held_frame.is_some() || self.channels.events_held()
+    }
+
+    /// The one owner of the pause the heartbeat sees: its missing-heartbeat
+    /// check is skipped while paused, and starts again from the resume.
+    fn update_pause(&mut self) {
+        let paused = self.paused();
+        if paused != self.reading_paused {
+            self.reading_paused = paused;
+            self.heartbeat.set_paused(paused);
+        }
+    }
+
+    /// Whether work a pause left can go on now, read from the state at the
+    /// moment the loop would sleep: the held header has room, or no event is
+    /// held and a whole frame is already buffered. The wake that made it so
+    /// may already have been polled, so the loop must not sleep on it
+    /// (Boundless ADR-0192); an incomplete frame waits for the socket.
+    fn can_resume(&self) -> bool {
+        match &self.held_frame {
+            Some(frame) => !self.no_room(frame),
+            None => !self.channels.events_held() && self.frame_buffered(),
+        }
+    }
+
+    /// Whether `parse` would act on what is buffered: a whole frame, or a
+    /// header that already fails the frame size check.
+    fn frame_buffered(&self) -> bool {
+        if self.receive_buffer.available_data() == 0 {
+            return false;
+        }
+        if self
+            .next_frame_size()
+            .is_some_and(|size| size > self.configuration.frame_ceiling())
+        {
+            return true;
+        }
+        let context = self.receive_buffer.parsing_context();
+        !matches!(parse_frame(context), Err(error) if error.is_incomplete())
+    }
+
+    /// Whether `frame` is a content header whose body has no room now.
+    fn no_room(&self, frame: &AMQPFrame) -> bool {
+        match (frame, &self.configuration.budget) {
+            (AMQPFrame::Header(channel_id, header), Some(budget)) => {
+                self.channels.get(*channel_id).is_some_and(|channel| {
+                    channel.retains_content(header.class_id) && !budget.has_room(header.body_size)
+                })
+            }
+            _ => false,
         }
     }
 
@@ -192,21 +283,14 @@ impl<
     }
 
     fn should_continue(&self, connection_killswitch: &KillSwitch) -> bool {
-        if self.connection_status.errored() {
+        if self.force_stop.killed() || self.connection_status.errored() {
             return false;
         }
 
         trace!(status=?self.status, connection_status=?self.connection_status.state(), internal_rpc_empty=%self.internal_rpc.is_empty(), frames_pending=%self.frames.has_pending(), conn_killed=%connection_killswitch.killed(), ser_frames_empty=%self.serialized_frames.is_empty(), "Should continue?");
 
         match self.status {
-            Status::Initial => {
-                (!self.half_closed
-                    && !self.connection_status.closing()
-                    && !self.connection_status.closed())
-                    || self.frames.has_pending()
-                    || self.send_buffer.available_data() > 0
-                    || !self.serialized_frames.is_empty()
-            }
+            Status::Initial => !self.half_closed,
             Status::Stop => false,
             Status::Connected => {
                 self.connection_status.connected()
@@ -234,48 +318,16 @@ impl<
                 let writable_waker = self.socket_state.writable_waker();
                 let mut writable_context = Context::from_waker(&writable_waker);
                 let (mut stream, res) = loop {
-                    let connect_result = {
                     let connect = || (self.connect)(self.uri.clone(), self.runtime.clone());
                     let runtime = self.runtime.clone();
                     let connect = connect.retry(self.backoff).sleep(move |dur| runtime.sleep(dur));
-                    let status = self.connection_status.clone();
-                    let cancel_runtime = self.runtime.clone();
-                    let cancellation = async move {
-                        loop {
-                            let state = status.state();
-                            if matches!(
-                                state,
-                                ConnectionState::Closing
-                                    | ConnectionState::Closed
-                                    | ConnectionState::Error
-                            ) {
-                                return Err(ErrorKind::InvalidConnectionState(state).into());
-                            }
-                            cancel_runtime.sleep(SHUTDOWN_POLL_INTERVAL).await;
-                        }
-                    };
-                    self.runtime.block_on(runtime::race(cancellation, connect))
-                    };
-                    let mut stream = match connect_result {
-                        Ok(stream) => stream,
-                        Err(err) => {
-                            trace!("Poison connection attempt");
-                            self.connection_status.poison(err.clone());
-                            self.frames.clear_connection_steps(&err);
-                            // A dial canceled by a close ends like a close
-                            // during the throttle.
-                            let result = if matches!(
-                                self.connection_status.state(),
-                                ConnectionState::Closing | ConnectionState::Closed
-                            ) {
-                                Ok(())
-                            } else {
-                                Err(err)
-                            };
-                            self.internal_rpc.stop();
-                            return result;
-                        }
-                    };
+                    let mut stream = self.runtime.block_on(connect)
+                        .map_err(|error| error.with_remote_close(self.connection_status.remote_close()))
+                        .inspect_err(|err| {
+                        trace!("Poison connection attempt");
+                        self.connection_status.poison(err.clone());
+                        self.frames.clear_connection_steps(err);
+                    })?;
                     self.half_closed = false;
                     let mut res = Ok(());
 
@@ -289,12 +341,14 @@ impl<
                         }
                     }
 
+                    if self.force_stop.killed(){break (stream,Ok(()));}
                     let connecting = self.connecting();
                     let reconnect = self.reconnecting();
 
                     trace!(status=?self.status, connection_status=?self.connection_status.state(), "io_loop exiting for {}", if reconnect { "reconnection" } else if connecting { "connection" } else { "shutdown" });
                     if self.first_connection && connecting && self.half_closed && res.is_ok() {
-                        let error = Error::from(io::Error::from(io::ErrorKind::ConnectionAborted));
+                        let error = Error::from(io::Error::from(io::ErrorKind::UnexpectedEof))
+                            .with_remote_close(self.connection_status.remote_close());
                         if self.frames.retry_connection_header() {
                             // Before Connection.Start, retry the protocol header with
                             // the same promise, including if it was only partly sent.
@@ -308,16 +362,12 @@ impl<
                         }
                     }
                     self.clear_serialized_frames(self.frames.poison().or_else(|| res.clone().err()).unwrap_or(
-                        ErrorKind::InvalidConnectionState(ConnectionState::Closed).into(),
+                        Error::from(ErrorKind::InvalidConnectionState(ConnectionState::Closed))
+                            .with_remote_close(self.connection_status.remote_close()),
                     ));
 
-                    if !connecting && !reconnect {
+                    if self.connection_status.rejection().is_some() || (!connecting && !reconnect) {
                         break (stream, res);
-                    }
-                    if self.connection_status.closed() {
-                        // Closed during this attempt: whatever is left of the
-                        // backoff, the close was requested.
-                        break (stream, self.end_closed());
                     }
 
                     let throttle = match self.global_backoff.next() {
@@ -326,26 +376,13 @@ impl<
                             error!("Exponential backoff attempts exhausted, aborting recovery");
                             let error = res.err().unwrap_or_else(|| {
                                 io::Error::from(io::ErrorKind::ConnectionAborted).into()
-                            });
+                            }).with_remote_close(self.connection_status.remote_close());
                             self.channels.set_connection_error(error.clone());
                             break (stream, Err(error));
                         }
                     };
                     debug!("Throttling {:?} before reconnection to avoid flooding", throttle);
-                    let started = std::time::Instant::now();
-                    while let Some(remaining) = throttle.checked_sub(started.elapsed()) {
-                        if self.connection_status.closing()
-                            || self.connection_status.closed()
-                            || self.connection_status.errored()
-                        {
-                            break;
-                        }
-                        std::thread::sleep(remaining.min(SHUTDOWN_POLL_INTERVAL));
-                    }
-
-                    if let Some(result) = self.end_after_throttle(&res) {
-                        break (stream, result);
-                    }
+                    std::thread::sleep(throttle);
 
                     self.reset();
                     if !self.first_connection {
@@ -355,14 +392,16 @@ impl<
 
                 trace!(status=?self.status, connection_status=?self.connection_status.state(), "io_loop entering exit/cleanup phase");
                 self.internal_rpc.stop();
-                if self.heartbeat.killswitch().killed()
+                if self.connection_status.rejection().is_none() && !self.force_stop.killed() && self.heartbeat.killswitch().killed()
                     && let Err(err) = self.runtime.block_on(std::future::poll_fn(move |cx| {
                         Pin::new(&mut stream)
                             .poll_close(cx)
                     })) {
                         error!(?err, "Failed to close IO stream");
                     }
-                res
+                // An error result is the connection's selected end once one
+                // is selected. A loop another thread stopped returns Ok(()).
+                res.map_err(|error| self.connection_status.error().unwrap_or(error))
             }).map_err(|err| Error::io(err, &runtime))?;
         waker.wake();
         Ok(handle)
@@ -370,39 +409,6 @@ impl<
 
     fn stop(&mut self) {
         self.status = Status::Stop;
-    }
-
-    /// How the IO loop ends when the connection was closed or failed during
-    /// the reconnect throttle, if it was.
-    fn end_after_throttle(&mut self, res: &Result<()>) -> Option<Result<()>> {
-        let state = self.connection_status.state();
-        // A protocol violation starts a close before it fails the connection:
-        // until the dispatcher fails it, the attempt's error tells it apart
-        // from a requested close.
-        let failed = res.as_ref().is_err_and(|err| !err.is_io_error());
-        match state {
-            ConnectionState::Closed => Some(self.end_closed()),
-            ConnectionState::Closing if !failed => Some(self.end_closed()),
-            // A failed connection ends in Error, whichever of this thread and
-            // the dispatcher gets there first.
-            ConnectionState::Closing | ConnectionState::Error => {
-                let error = res
-                    .clone()
-                    .err()
-                    .unwrap_or_else(|| ErrorKind::InvalidConnectionState(state).into());
-                self.channels.set_connection_error(error.clone());
-                Some(Err(error))
-            }
-            _ => None,
-        }
-    }
-
-    /// End a connection whose close was requested while it was recovering.
-    fn end_closed(&mut self) -> Result<()> {
-        let error: Error = ErrorKind::InvalidConnectionState(ConnectionState::Closed).into();
-        self.frames.drop_pending(error.clone(), &self.internal_rpc);
-        self.channels.set_connection_closed(error);
-        Ok(())
     }
 
     fn poll_socket_events(&mut self) {
@@ -424,7 +430,7 @@ impl<
     ) -> Result<()> {
         trace!("io_loop run");
         self.poll_socket_events();
-        if !self.ensure_setup() {
+        if !self.ensure_setup()? {
             return Ok(());
         }
         self.check_connection_state();
@@ -434,11 +440,19 @@ impl<
             has_data=%self.has_data(),
             "io_loop do_run",
         );
-        if !self.can_read() && !self.can_write() && self.should_continue(connection_killswitch) {
+        if !self.can_read()
+            && !self.can_write()
+            && !self.can_resume()
+            && self.should_continue(connection_killswitch)
+        {
             trace!("io_loop cannot do anything for now, waiting for socket events.");
             self.socket_state.wait();
         }
         self.poll_socket_events();
+        self.update_pause();
+        if self.force_stop.killed() {
+            return Ok(());
+        }
         self.attempt_flush(stream.as_mut(), writable_context, connection_killswitch)?;
         self.write(stream.as_mut(), writable_context, connection_killswitch)?;
         self.check_connection_state();
@@ -446,6 +460,10 @@ impl<
             self.read(stream, readable_context, connection_killswitch)?;
         }
         self.handle_frames(connection_killswitch)?;
+        #[cfg(test)]
+        if self.paused() {
+            self.channels.paused_pass();
+        }
         self.check_connection_state();
         trace!(
             can_read=%self.socket_state.readable(),
@@ -458,24 +476,47 @@ impl<
     }
 
     fn critical_error(&mut self, connection_killswitch: &KillSwitch, error: Error) -> Result<()> {
-        if error.is_io_error() {
+        let error = self.connection_status.retain_remote_close(error);
+        // The receive path queued its local close before returning this error.
+        // Keep I/O and its RPC scope alive until that close's write completion
+        // applies the original error. Later input can abandon the attempt, but
+        // shared shutdown ownership prevents any of its native side effects.
+        if matches!(error.kind(), ErrorKind::ProtocolViolation(_))
+            && self.rejected_frame.is_none()
+            && !self.connection_status.errored()
+        {
+            self.rejected_frame = Some(error.clone());
+            return Err(error);
+        }
+        // If writing fails, the rejection still owns the connection's end.
+        let io_error = error.is_io_error();
+        let error = self.rejected_frame.clone().unwrap_or(error);
+        if io_error {
             connection_killswitch.kill();
         }
-        if !self.connection_status.closing() && self.channels.can_recover(&error) {
+        if self.connection_status.rejection().is_none() && self.channels.can_recover(&error) {
             self.internal_rpc.init_connection_recovery(error.clone());
             return Err(error);
         }
 
+        self.stop();
+        self.channels.set_connection_error(error.clone());
+        // The connection's recorded first error answers what this failure
+        // ends: the handshake, every serialized receipt and the driver's
+        // result. A later transport or state error is only how it showed.
+        let error = self.connection_status.error().unwrap_or(error);
         if let Some(resolver) = self.frames.connection_resolver(0) {
             resolver.reject(error.clone());
         }
-        self.stop();
-        self.internal_rpc.set_connection_error(error.clone());
         self.clear_serialized_frames(error.clone());
         Err(error)
     }
 
     fn clear_serialized_frames(&mut self, error: Error) {
+        let error = match self.connection_status.error() {
+            Some(selected) => selected,
+            None => error.with_remote_close(self.connection_status.remote_close()),
+        };
         if !self.serialized_frames.is_empty() {
             trace!(
                 "We're quitting but had leftover frames, tag them as 'not sent' with current error"
@@ -530,8 +571,9 @@ impl<
         writable_context: &mut Context<'_>,
         connection_killswitch: &KillSwitch,
     ) -> Result<()> {
-        while self.can_write() {
-            let res = self.write_to_stream(stream.as_mut(), writable_context);
+        while !self.force_stop.killed() && self.can_write() {
+            let res =
+                self.write_to_stream(stream.as_mut(), writable_context, connection_killswitch);
             self.handle_io_result(connection_killswitch, res)?;
         }
         Ok(())
@@ -543,7 +585,7 @@ impl<
         readable_context: &mut Context<'_>,
         connection_killswitch: &KillSwitch,
     ) -> Result<()> {
-        while self.can_read() {
+        while !self.force_stop.killed() && self.can_read() {
             let res =
                 self.read_from_stream(stream.as_mut(), readable_context, connection_killswitch);
             let stop = res.as_ref().is_ok_and(|stop| *stop);
@@ -559,13 +601,10 @@ impl<
         &mut self,
         mut stream: Pin<&mut T>,
         writable_context: &mut Context<'_>,
+        connection_killswitch: &KillSwitch,
     ) -> Result<()> {
         self.flush(stream.as_mut(), writable_context)?;
-        self.serialize()?;
-
-        if self.send_buffer.available_data() == 0 {
-            return Ok(());
-        }
+        self.serialize(connection_killswitch)?;
 
         let res = self
             .send_buffer
@@ -622,9 +661,10 @@ impl<
     ) -> Result<bool> {
         match self.connection_status.state() {
             ConnectionState::Closed => Ok(true),
-            ConnectionState::Error => {
-                Err(ErrorKind::InvalidConnectionState(ConnectionState::Error).into())
-            }
+            ConnectionState::Error => Err(Error::from(ErrorKind::InvalidConnectionState(
+                ConnectionState::Error,
+            ))
+            .with_remote_close(self.connection_status.remote_close())),
             _ => {
                 let res = self
                     .receive_buffer
@@ -637,6 +677,8 @@ impl<
 
                         trace!("read {} bytes", sz);
                         self.receive_buffer.fill(sz);
+                    } else if let Some(error) = self.connection_status.rejection() {
+                        return Err(error);
                     } else if self.half_closed {
                         return self.handle_half_closed_connection(false);
                     } else {
@@ -667,68 +709,43 @@ impl<
                     "We're in the process of recovering connection, quit reading socket to enter recovery"
                 );
             }
-            // EOF is final: wait for pending writes instead of reading it again.
-            self.socket_state.handle_eof();
             return Ok(true);
         }
         self.socket_state
-            .handle_io_result(Err(io::Error::from(io::ErrorKind::ConnectionAborted).into()))?;
+            .handle_io_result(Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()))?;
         Ok(false)
     }
 
-    fn serialize(&mut self) -> Result<()> {
-        while let Some(next_msg) = self.frames.pop() {
-            // A body frame that cannot fit behind the data already buffered
-            // waits for that data to be written, without being copied first.
-            if let AMQPFrame::Body(_, payload) = &*next_msg
-                && self.send_buffer.available_data() > 0
-                && self.send_buffer.available_space() < payload.len() + FRAME_OVERHEAD
-            {
-                self.frames.retry(next_msg);
-                break;
-            }
-            trace!("will write frame to buffer");
+    fn serialize(&mut self, connection_killswitch: &KillSwitch) -> Result<()> {
+        while let Some(next_msg) = self.frames.pop(self.channels.flow()) {
+            trace!(%next_msg, "will write to buffer");
             let checkpoint = self.send_buffer.checkpoint();
             let res = gen_frame(&next_msg)((&mut self.send_buffer).into());
             match res.map(|w| w.into_inner().1) {
-                Ok(sz) if sz > self.frame_limit() as u64 => {
-                    self.send_buffer.rollback(checkpoint);
-                    let error: Error =
-                        ErrorKind::SerialisationError(Arc::new(GenError::BufferTooSmall(
-                            usize::try_from(sz - self.frame_limit() as u64).unwrap_or(usize::MAX),
-                        )))
-                        .into();
-                    next_msg.reject(error.clone());
-                    return Err(error);
-                }
                 Ok(sz) => self
                     .serialized_frames
                     .push_back(next_msg.into_serialized_frame(sz as FrameSize)),
                 Err(e) => {
                     self.send_buffer.rollback(checkpoint);
                     match e {
-                        GenError::BufferTooSmall(needed) => {
+                        GenError::BufferTooSmall(_)
+                            if self.send_buffer.available_data() == 0
+                                && self.grow_send_buffer(&next_msg) =>
+                        {
+                            // The empty buffer now holds exactly this frame.
                             self.frames.retry(next_msg);
-                            if self.send_buffer.available_data() > 0 {
-                                break;
-                            }
-                            let capacity = self.send_buffer.capacity();
-                            let target = capacity
-                                .saturating_add(needed)
-                                .max(capacity.saturating_mul(2))
-                                .min(self.frame_limit());
-                            if target <= capacity || self.send_buffer.grow(target).is_err() {
-                                return Err(ErrorKind::SerialisationError(Arc::new(
-                                    GenError::BufferTooSmall(needed),
-                                ))
-                                .into());
-                            }
+                        }
+                        GenError::BufferTooSmall(_) => {
+                            // Requeue msg
+                            self.frames.retry(next_msg);
+                            break;
                         }
                         e => {
                             error!(error=?e, "error generating frame");
-                            let error: Error = ErrorKind::SerialisationError(Arc::new(e)).into();
-                            next_msg.reject(error.clone());
-                            return Err(error);
+                            self.critical_error(
+                                connection_killswitch,
+                                ErrorKind::SerialisationError(Arc::new(e)).into(),
+                            )?;
                         }
                     }
                 }
@@ -737,84 +754,88 @@ impl<
         Ok(())
     }
 
+    /// An empty send buffer that cannot hold the next frame grows to exactly
+    /// that frame. After Tune every method and header frame has passed the
+    /// outbound admission, and body frames are split below the ceiling.
+    fn grow_send_buffer(&mut self, frame: &AMQPFrame) -> bool {
+        let size = crate::frame_size::frame_bytes(frame);
+        let grown = usize::try_from(size).is_ok_and(|size| self.send_buffer.grow(size));
+        if grown {
+            self.record_buffers();
+        }
+        grown
+    }
+
     fn handle_frames(&mut self, connection_killswitch: &KillSwitch) -> Result<bool> {
         let mut did_something = false;
+        if let Some(frame) = self.held_frame.take() {
+            if self.no_room(&frame) {
+                self.held_frame = Some(frame);
+            } else {
+                self.channels.handle_frame(frame)?;
+                did_something = true;
+            }
+        }
         while self.can_parse() {
             if let Some(frame) = self.parse(connection_killswitch)? {
-                let open_ok = matches!(
-                    &frame,
-                    AMQPFrame::Method(
-                        0,
-                        amq_protocol::protocol::AMQPClass::Connection(
-                            amq_protocol::protocol::connection::AMQPMethod::OpenOk(_)
-                        )
-                    )
-                );
-                self.channels
-                    .handle_frame(frame)
-                    .inspect_err(|err| self.internal_rpc.set_connection_error(err.clone()))?;
-                if open_ok && self.status == Status::Initial {
-                    // Successfully handling OpenOk on this stream validates it.
-                    // Record the milestone before checking shared Closing state,
-                    // including when its Close frame has not been enqueued yet.
-                    self.finish_handshake();
+                if self.no_room(&frame) {
+                    self.held_frame = Some(frame);
+                    break;
                 }
+                self.channels.handle_frame(frame)?;
                 did_something = true;
             } else {
                 break;
             }
         }
+        #[cfg(test)]
+        if self.channels.events_held() {
+            self.channels.parse_stopped();
+        }
+        self.update_pause();
         Ok(did_something)
     }
 
     fn parse(&mut self, connection_killswitch: &KillSwitch) -> Result<Option<AMQPFrame>> {
-        if let Some(wire_len) = self.receive_buffer.frame_wire_len() {
-            if wire_len > self.frame_limit() as u64 {
-                let error = AMQPError::new(
-                    AMQPHardError::FRAMEERROR.into(),
-                    format!("frame too large: {wire_len} bytes").into(),
-                );
-                self.channels
-                    .channel0()
-                    .report_protocol_violation(error, 0, 0)?;
-            }
-            let wire_len = wire_len as usize;
-            if wire_len > self.receive_buffer.capacity()
-                && let Err(err) = self.receive_buffer.grow(wire_len)
-            {
-                // The frame is within the negotiated size: this transport
-                // is fine, but the connection cannot go on without it.
-                error!(bytes = wire_len, %err, "cannot allocate the receive buffer for a frame");
-                let error = AMQPError::new(
-                    AMQPHardError::RESOURCEERROR.into(),
-                    format!("cannot buffer a frame of {wire_len} bytes").into(),
-                );
-                self.channels
-                    .channel0()
-                    .report_protocol_violation(error, 0, 0)?;
+        if let Some(size) = self.next_frame_size() {
+            let maximum = self.configuration.frame_ceiling();
+            if size > maximum {
+                return self
+                    .critical_error(
+                        connection_killswitch,
+                        ErrorKind::FrameTooLarge {
+                            maximum,
+                            observed: size,
+                        }
+                        .into(),
+                    )
+                    .map(|_| None);
             }
         }
-        match parse_frame(self.receive_buffer.parsing_context()) {
+        let context = self.receive_buffer.parsing_context();
+        match parse_frame(context) {
             Ok((i, f)) => {
                 let consumed = self.receive_buffer.offset(i);
-                let frame_max = self.configuration.frame_max() as usize;
-                if frame_max > 0 && consumed > frame_max {
+                let frame_max = self.configuration.frame_ceiling() as usize;
+                if consumed > frame_max {
                     error!(bytes = consumed, "received large frame");
-                    let error = AMQPError::new(
-                        AMQPHardError::FRAMEERROR.into(),
-                        format!("frame too large: {consumed} bytes").into(),
-                    );
-                    self.channels
-                        .channel0()
-                        .report_protocol_violation(error, 0, 0)
-                        .or_else(|err| self.critical_error(connection_killswitch, err))?;
+                    return self
+                        .critical_error(
+                            connection_killswitch,
+                            ErrorKind::FrameTooLarge {
+                                maximum: frame_max as u64,
+                                observed: consumed as u64,
+                            }
+                            .into(),
+                        )
+                        .map(|_| None);
                 }
                 self.receive_buffer.consume(consumed);
                 Ok(Some(f))
             }
             Err(e) => {
                 if !e.is_incomplete() {
-                    error!(error=?e, "parse error");
+                    error!("AMQP parse error");
                     self.critical_error(connection_killswitch, ErrorKind::ParsingError(e).into())?;
                 }
                 Ok(None)
@@ -845,221 +866,30 @@ fn io_loop_span(connect_span: tracing::Span) -> tracing::Span {
     span
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        ConnectionProperties, Promise, configuration::Configuration, events::Events,
-        internal_rpc::InternalRPC, runtime, secret_update::SecretUpdate,
-    };
-
-    type TestKit = runtime::DefaultRuntimeKit;
-
-    /// An IO loop whose connection is in `state`, with a dispatcher that is
-    /// created but not started.
-    #[allow(clippy::type_complexity)]
-    fn test_io_loop(
-        uri: AMQPUri,
-        properties: ConnectionProperties,
-        state: ConnectionState,
-    ) -> (
-        IoLoop<
-            TestKit,
-            impl AsyncFn(
-                AMQPUri,
-                Runtime<TestKit>,
-            ) -> Result<AsyncTcpStream<<TestKit as Reactor>::TcpStream>>
-            + Send
-            + Sync
-            + 'static,
-        >,
-        InternalRPC<TestKit>,
-        Channels,
-    ) {
-        let runtime = runtime::default_runtime().unwrap();
-        let configuration = Configuration::new(&uri, properties);
-        let status = ConnectionStatus::new(&uri);
-        status.set_state(state);
-        let frames = Frames::default();
-        let socket_state = SocketState::default();
-        let handle = socket_state.handle();
-        let heartbeat = Heartbeat::new(status.clone(), runtime.clone());
-        let secret_update = SecretUpdate::new(
-            status.clone(),
-            runtime.clone(),
-            configuration.auth_provider.clone(),
-        );
-        let rpc = InternalRPC::new(
-            runtime.clone(),
-            heartbeat.clone(),
-            secret_update,
-            frames.clone(),
-            handle.clone(),
-        );
-        let channels = Channels::new(
-            configuration.clone(),
-            status.clone(),
-            handle,
-            rpc.handle(),
-            frames.clone(),
-            Events::new(status.clone()),
-        );
-        let io_loop = IoLoop::new(
-            status,
-            configuration.negotiated_config,
-            channels.clone(),
-            rpc.handle(),
-            frames,
-            socket_state,
-            heartbeat,
-            runtime,
-            async |_, _| Err(Error::other("unexpected connection attempt")),
-            uri,
-            ExponentialBuilder::default(),
-        );
-        (io_loop, rpc, channels)
-    }
-
-    #[test]
-    fn a_transport_stopped_before_tune_keeps_the_pre_tune_frame_limit() {
-        let (mut io_loop, _rpc, _channels) = test_io_loop(
-            AMQPUri::default(),
-            ConnectionProperties::default(),
-            ConnectionState::Connecting,
-        );
-        // The header of a Connection.Start whose payload has not arrived yet.
-        io::Write::write_all(&mut &mut io_loop.receive_buffer, &[1, 0, 0, 0, 0, 1, 0]).unwrap();
-        io_loop.stop();
-        assert!(!io_loop.handle_frames(&KillSwitch::default()).unwrap());
-        assert_eq!(io_loop.receive_buffer.available_data(), 7);
-    }
-
-    #[test]
-    fn after_the_throttle_a_failure_ends_in_error_and_a_close_closed() {
-        let (mut io_loop, _rpc, channels) = test_io_loop(
-            AMQPUri::default(),
-            ConnectionProperties::default().enable_auto_recover(),
-            ConnectionState::Connecting,
-        );
-        io_loop.first_connection = false;
-        let violation: Error = ErrorKind::ProtocolError(AMQPError::new(
-            AMQPHardError::FRAMEERROR.into(),
-            "frame too large".into(),
-        ))
-        .into();
-        // The dispatcher started the violation's close but did not fail the
-        // connection yet when the throttle ended.
-        channels.set_connection_closing();
-        let result = io_loop.end_after_throttle(&Err(violation));
-        assert!(matches!(
-            result,
-            Some(Err(error)) if matches!(error.kind(), ErrorKind::ProtocolError(_))
-        ));
-        assert!(io_loop.connection_status.errored());
-
-        let (mut io_loop, _rpc, _channels) = test_io_loop(
-            AMQPUri::default(),
-            ConnectionProperties::default().enable_auto_recover(),
-            ConnectionState::Closed,
-        );
-        assert!(matches!(io_loop.end_after_throttle(&Ok(())), Some(Ok(()))));
-        assert!(io_loop.connection_status.closed());
-
-        // A first connect dropped while retrying its protocol header.
-        let (mut io_loop, _rpc, channels) = test_io_loop(
-            AMQPUri::default(),
-            ConnectionProperties::default().enable_auto_recover(),
-            ConnectionState::Connecting,
-        );
-        channels.set_connection_closing();
-        let retry: Error = io::Error::from(io::ErrorKind::ConnectionAborted).into();
-        assert!(matches!(
-            io_loop.end_after_throttle(&Err(retry)),
-            Some(Ok(()))
-        ));
-        assert!(io_loop.connection_status.closed());
-    }
-
-    struct EofTransport {
-        reads: usize,
-    }
-
-    impl AsyncRead for EofTransport {
-        fn poll_read(
-            mut self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &mut [u8],
-        ) -> Poll<io::Result<usize>> {
-            self.reads += 1;
-            Poll::Ready(Ok(0))
+impl<RK, S, C> Drop for IoLoop<RK, S, C>
+where
+    RK: RuntimeKit + Clone + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    C: AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
+{
+    fn drop(&mut self) {
+        // This covers EOF, connector failure and unwind as well as explicit stop.
+        // Resolve library waiters before canceling the RPC task that owns them.
+        if !self.connection_status.closed() && !self.connection_status.errored() {
+            if let Some(error) = self.rejected_frame.clone().or_else(|| self.frames.poison()) {
+                self.channels.set_connection_error(error);
+            } else {
+                self.channels.stop_supplied_driver();
+            }
         }
-    }
-
-    impl AsyncWrite for EofTransport {
-        fn poll_write(
-            self: Pin<&mut Self>,
-            _: &mut Context<'_>,
-            _: &[u8],
-        ) -> Poll<io::Result<usize>> {
-            Poll::Pending
+        // A failed/aborted write can stop the RPC task before its completion
+        // future runs. The physical loop has ended now, so release the same
+        // reserved handshake verdict before canceling that task.
+        if let Some(error) = &self.rejected_frame
+            && let Some(handshake) = self.connection_status.defer_handshake_close(error.clone())
+        {
+            handshake.finish_close();
         }
-
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-            Poll::Ready(Ok(()))
-        }
-    }
-
-    #[test]
-    fn handshake_eof_waits_for_a_pending_write_instead_of_reading_again() {
-        let (mut io_loop, _rpc, _channels) = test_io_loop(
-            AMQPUri::default(),
-            ConnectionProperties::default(),
-            ConnectionState::Connecting,
-        );
-        let handle = io_loop.socket_state.handle();
-        let readable_waker = io_loop.socket_state.readable_waker();
-        let writable_waker = io_loop.socket_state.writable_waker();
-        let (_sent, resolver) = Promise::new("handshake write");
-        io_loop
-            .frames
-            .push_frames(0, vec![AMQPFrame::Heartbeat], resolver);
-        let mut stream = EofTransport { reads: 0 };
-        let epoch = KillSwitch::default();
-        io_loop
-            .run(
-                Pin::new(&mut stream),
-                &mut Context::from_waker(&readable_waker),
-                &mut Context::from_waker(&writable_waker),
-                &epoch,
-            )
-            .unwrap();
-        assert!(io_loop.half_closed);
-        assert!(io_loop.should_continue(&epoch));
-        // Queued dispatcher commands defer the first EOF: it is read again.
-        assert_eq!(stream.reads, 2);
-
-        // Nothing can progress until the pending write does: the next run
-        // waits for a socket event.
-        let worker = std::thread::spawn(move || {
-            let result = io_loop.run(
-                Pin::new(&mut stream),
-                &mut Context::from_waker(&readable_waker),
-                &mut Context::from_waker(&writable_waker),
-                &epoch,
-            );
-            (result, stream)
-        });
-        // A wake sent before the run starts is drained by it: keep waking.
-        while !worker.is_finished() {
-            std::thread::sleep(Duration::from_millis(10));
-            handle.wake();
-        }
-        let (result, stream) = worker.join().unwrap();
-        result.unwrap();
-        assert_eq!(stream.reads, 2);
+        self.internal_rpc.task_scope.stop();
     }
 }

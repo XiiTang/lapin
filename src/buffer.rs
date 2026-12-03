@@ -3,16 +3,11 @@ use amq_protocol::frame::{BackToTheBuffer, GenError, GenResult, WriteContext};
 use futures_io::{AsyncRead, AsyncWrite};
 use std::{
     cmp,
-    collections::TryReserveError,
     io::{self, IoSlice, IoSliceMut},
     pin::Pin,
     task::{Context, Poll},
 };
-
-/// The type, channel and size that precede a frame's payload
-const FRAME_HEADER_LEN: usize = 7;
-/// The bytes a frame adds to its payload: its header and its end octet
-pub(crate) const FRAME_OVERHEAD: usize = FRAME_HEADER_LEN + 1;
+use zeroize::Zeroize;
 
 #[derive(Debug, PartialEq, Clone)]
 pub(crate) struct Buffer {
@@ -25,7 +20,7 @@ pub(crate) struct Buffer {
 
 pub(crate) struct Checkpoint {
     end: usize,
-    available_data: usize,
+    backwards: bool,
 }
 
 impl Buffer {
@@ -40,6 +35,7 @@ impl Buffer {
     }
 
     pub(crate) fn reset(&mut self) {
+        self.memory.as_mut_slice().zeroize();
         self.position = 0;
         self.end = 0;
         self.available_data = 0;
@@ -48,67 +44,58 @@ impl Buffer {
     pub(crate) fn checkpoint(&self) -> Checkpoint {
         Checkpoint {
             end: self.end,
-            available_data: self.available_data,
+            backwards: true,
         }
     }
 
     pub(crate) fn rollback(&mut self, checkpoint: Checkpoint) {
-        self.end = checkpoint.end;
-        self.available_data = checkpoint.available_data;
-    }
-
-    pub(crate) fn grow(&mut self, new_size: usize) -> Result<bool, TryReserveError> {
-        if self.capacity >= new_size {
-            return Ok(false);
+        if checkpoint.end == self.end {
+            return;
         }
-
-        let old_capacity = self.capacity;
-        let growth = new_size - old_capacity;
-
-        self.memory.try_reserve_exact(new_size - old_capacity)?;
-        self.memory.resize(new_size, 0);
-        self.capacity = new_size;
-
-        if self.end <= self.position && self.available_data > 0 {
-            // We have data and the "tail" was at the beginning of the buffer.
-            // We need to move it in the new end.
-            let (old, new) = self.memory.split_at_mut(old_capacity);
-            if self.end < growth {
-                // There is enough room in the new end for this whole "tail".
-                new[..self.end].copy_from_slice(&old[..self.end]);
-                self.end += old_capacity;
+        if checkpoint.backwards {
+            if self.end > checkpoint.end {
+                self.available_data -= self.end - checkpoint.end;
             } else {
-                // Fill the new end with as much data as we can.
-                new.copy_from_slice(&old[..growth]);
-                // We still have [growth..old_end] to move into [0..new_end]
-                // copy_within handles the overlap correctly, if any.
-                self.memory.copy_within(growth..self.end, 0);
-                // We also update the end pointer to the right location.
-                self.end -= growth;
+                self.available_data -= self.end + (self.capacity - checkpoint.end);
             }
+        } else if self.end > checkpoint.end {
+            self.available_data += (self.capacity - self.end) + checkpoint.end;
+        } else {
+            self.available_data += checkpoint.end - self.end;
         }
-
-        Ok(true)
-    }
-
-    pub(crate) fn available_data(&self) -> usize {
-        self.available_data
+        self.end = checkpoint.end;
     }
 
     pub(crate) fn capacity(&self) -> usize {
         self.capacity
     }
 
-    pub(crate) fn frame_wire_len(&self) -> Option<u64> {
-        if self.available_data < FRAME_HEADER_LEN {
-            return None;
+    /// Grows the buffer to exactly `new_size` bytes, keeping its data in
+    /// order at the start of a new allocation: a wrapped tail is linearized,
+    /// and the old allocation is erased before it is released.
+    pub(crate) fn grow(&mut self, new_size: usize) -> bool {
+        if self.capacity >= new_size {
+            return false;
         }
-        let byte = |offset: usize| self.memory[(self.position + offset) % self.capacity];
-        if [byte(0), byte(1), byte(2), byte(3)] == *b"AMQP" {
-            return None;
+        let mut memory = Vec::new();
+        memory.reserve_exact(new_size);
+        let data = self.available_data;
+        if data > 0 {
+            let first = data.min(self.capacity - self.position);
+            memory.extend_from_slice(&self.memory[self.position..self.position + first]);
+            memory.extend_from_slice(&self.memory[..data - first]);
         }
-        let size = u32::from_be_bytes([byte(3), byte(4), byte(5), byte(6)]) as u64;
-        Some(size + FRAME_OVERHEAD as u64)
+        memory.resize(new_size, 0);
+        let mut old = std::mem::replace(&mut self.memory, memory);
+        old.as_mut_slice().zeroize();
+        self.capacity = new_size;
+        self.position = 0;
+        self.end = data % new_size;
+        true
+    }
+
+    pub(crate) fn available_data(&self) -> usize {
+        self.available_data
     }
 
     pub(crate) fn available_space(&self) -> usize {
@@ -117,6 +104,9 @@ impl Buffer {
 
     pub(crate) fn consume(&mut self, count: usize) -> usize {
         let cnt = cmp::min(count, self.available_data());
+        let first = cnt.min(self.capacity - self.position);
+        self.memory[self.position..self.position + first].zeroize();
+        self.memory[..cnt - first].zeroize();
         self.position += cnt;
         self.position %= self.capacity;
         self.available_data -= cnt;
@@ -240,7 +230,8 @@ impl BackToTheBuffer for &mut Buffer {
         let start = s.write.checkpoint();
         s.write.fill(reserved);
         generator(s).and_then(|(s, tmp)| {
-            let end = s.write.checkpoint();
+            let mut end = s.write.checkpoint();
+            end.backwards = false;
             s.write.rollback(start);
             #[allow(clippy::manual_inspect)]
             before(s, tmp).map(|s| {
@@ -251,81 +242,59 @@ impl BackToTheBuffer for &mut Buffer {
     }
 }
 
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.memory.as_mut_slice().zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Buffer;
+    use super::*;
+    use std::io::Write;
 
-    #[test]
-    fn grow_preserves_wrapped_data_when_tail_fits() {
-        let mut buffer = Buffer::with_capacity(8);
-        buffer.memory[6..8].copy_from_slice(&[1, 2]);
-        buffer.memory[..2].copy_from_slice(&[3, 4]);
-        buffer.position = 6;
-        buffer.end = 2;
-        buffer.available_data = 4;
-
-        assert!(buffer.grow(16).unwrap());
-        assert_eq!(buffer.capacity, 16);
-        assert_eq!(buffer.available_data(), 4);
-        assert_eq!(&buffer.memory[buffer.position..buffer.end], &[1, 2, 3, 4]);
+    fn contents(buffer: &Buffer) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let context = buffer.parsing_context();
+        bytes.extend(context.iter().copied());
+        bytes
     }
 
     #[test]
-    fn grow_preserves_wrapped_data_when_tail_exceeds_growth() {
-        // A tail longer than the growth, then one exactly as long.
-        for tail in [3u8, 2] {
+    fn growth_linearizes_a_wrapped_tail_of_any_length() {
+        // A tail shorter than the growth panicked in the former copy.
+        for tail in [1usize, 3, 6] {
             let mut buffer = Buffer::with_capacity(8);
-            buffer.memory[5..8].copy_from_slice(&[1, 2, 3]);
-            let tail_data = (10..10 + tail).collect::<Vec<_>>();
-            buffer.memory[..tail as usize].copy_from_slice(&tail_data);
-            buffer.position = 5;
-            buffer.end = tail as usize;
-            buffer.available_data = 3 + tail as usize;
+            (&mut buffer).write_all(&[0, 1, 2, 3, 4, 5, 6, 7]).unwrap();
+            buffer.consume(6);
+            let wrapped: Vec<u8> = (10..10 + tail as u8).collect();
+            (&mut buffer).write_all(&wrapped).unwrap();
+            let mut expected = vec![6, 7];
+            expected.extend(&wrapped);
+            assert_eq!(contents(&buffer), expected);
 
-            assert!(buffer.grow(10).unwrap());
-            assert_eq!(buffer.capacity, 10);
-            assert_eq!(buffer.available_data(), 3 + tail as usize);
-            assert_eq!(
-                buffer.end,
-                (buffer.position + buffer.available_data()) % buffer.capacity
-            );
-            let data = (0..buffer.available_data())
-                .map(|offset| buffer.memory[(buffer.position + offset) % buffer.capacity])
-                .collect::<Vec<_>>();
-            assert_eq!(data, [&[1, 2, 3][..], &tail_data].concat());
+            assert!(buffer.grow(13));
+            assert_eq!(buffer.capacity(), 13);
+            assert_eq!(buffer.memory.capacity(), 13);
+            assert_eq!(contents(&buffer), expected);
+            (&mut buffer).write_all(&[99]).unwrap();
+            expected.push(99);
+            assert_eq!(contents(&buffer), expected);
+            assert_eq!(buffer.consume(expected.len()), expected.len());
+            assert_eq!(buffer.available_data(), 0);
         }
     }
 
     #[test]
-    fn rollback_restores_empty_state_after_a_full_wrap() {
-        let mut buffer = Buffer::with_capacity(8);
-        let checkpoint = buffer.checkpoint();
-        buffer.fill(8);
-        assert_eq!(buffer.end, checkpoint.end);
-        buffer.rollback(checkpoint);
-        assert_eq!(buffer.available_data(), 0);
-        assert_eq!(buffer.available_space(), 8);
-    }
-
-    #[test]
-    fn frame_size_hint_reads_wrapped_header() {
-        let mut buffer = Buffer::with_capacity(10);
-        buffer.position = 7;
-        buffer.end = 4;
-        buffer.available_data = 7;
-        for (index, byte) in [1, 0, 0, 0, 0, 1, 0].iter().enumerate() {
-            buffer.memory[(7 + index) % 10] = *byte;
-        }
-        assert_eq!(buffer.frame_wire_len(), Some(264));
-    }
-
-    #[test]
-    fn frame_size_hint_does_not_overflow_on_32_bit_targets() {
-        let mut buffer = Buffer::with_capacity(7);
-        buffer
-            .memory
-            .copy_from_slice(&[1, 0, 0, 255, 255, 255, 255]);
-        buffer.fill(7);
-        assert_eq!(buffer.frame_wire_len(), Some(u32::MAX as u64 + 8));
+    fn growth_of_a_full_buffer_keeps_every_byte() {
+        let mut buffer = Buffer::with_capacity(4);
+        (&mut buffer).write_all(&[1, 2, 3, 4]).unwrap();
+        buffer.consume(2);
+        (&mut buffer).write_all(&[5, 6]).unwrap();
+        assert_eq!(buffer.available_space(), 0);
+        assert!(buffer.grow(6));
+        assert_eq!(contents(&buffer), vec![3, 4, 5, 6]);
+        assert_eq!(buffer.available_space(), 2);
+        assert!(!buffer.grow(6));
     }
 }

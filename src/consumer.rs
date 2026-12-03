@@ -2,7 +2,7 @@ use crate::{
     BasicProperties, Error, Result,
     channel_closer::ChannelCloser,
     consumer_canceler::ConsumerCanceler,
-    consumer_status::ConsumerStatus,
+    consumer_status::{ConsumerState, ConsumerStatus},
     error_holder::ErrorHolder,
     internal_rpc::InternalRPCHandle,
     listener::Listener,
@@ -231,19 +231,78 @@ impl Consumer {
             .reset(self.options.no_ack, self.status.delegate());
     }
 
+    /// Drop unread and partially assembled deliveries for this exact consumer.
+    /// Future content still advances the connection's frame parser.
+    pub fn abandon_deliveries(&self) {
+        {
+            let mut inner = self.lock_inner();
+            inner.abandoned = true;
+            inner.current_message = None;
+            inner.drop_prefetched_messages(None);
+        }
+        self.internal_rpc.wake();
+    }
+
+    pub(crate) fn retains_deliveries(&self) -> bool {
+        !self.lock_inner().abandoned
+    }
+
     pub(crate) fn start_new_delivery(&self, delivery: Delivery) {
-        self.lock_inner().current_message = Some(delivery);
+        let mut inner = self.lock_inner();
+        if !inner.abandoned {
+            inner.current_message = Some(delivery);
+        }
+    }
+
+    /// Whether this original registration has been retired.
+    #[must_use]
+    pub fn is_retired(&self) -> bool {
+        self.status.state().is_canceled()
+    }
+
+    /// The peer retired this registration before a managed local Cancel was admitted.
+    #[must_use]
+    pub fn retired_before_cancel(&self) -> bool {
+        let inner = self.lock_inner();
+        self.status.state() == ConsumerState::CanceledByPeer && inner.cancel_exchange.is_none()
+    }
+
+    /// Observe retirement independently of reading deliveries or sending Cancel.
+    pub async fn retired(&self) {
+        let mut listener = self.listener.clone();
+        future::poll_fn(|cx| {
+            loop {
+                listener.arm();
+                if self.is_retired() {
+                    return Poll::Ready(());
+                }
+                if listener.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        })
+        .await;
+    }
+
+    pub(crate) fn cancel_exchange(&self) -> Option<CancelExchange> {
+        self.lock_inner().cancel_exchange.clone()
+    }
+
+    pub(crate) fn start_cancel_exchange(&self, exchange: CancelExchange) {
+        self.lock_inner().cancel_exchange = Some(exchange);
     }
 
     pub(crate) fn handle_content_header_frame(
         &self,
         size: PayloadSize,
         properties: BasicProperties,
+        reservation: Option<crate::limits::Reservation>,
     ) {
-        self.check_new_delivery(
-            self.lock_inner()
-                .handle_content_header_frame(size, properties),
-        );
+        self.check_new_delivery(self.lock_inner().handle_content_header_frame(
+            size,
+            properties,
+            reservation,
+        ));
     }
 
     pub(crate) fn handle_body_frame(&self, remaining_size: PayloadSize, payload: Vec<u8>) {
@@ -260,14 +319,22 @@ impl Consumer {
     }
 
     pub(crate) fn cancel(&self) {
+        self.cancel_with_origin(false);
+    }
+
+    pub(crate) fn cancel_by_peer(&self) {
+        self.cancel_with_origin(true);
+    }
+
+    fn cancel_with_origin(&self, by_peer: bool) {
         trace!(consumer_tag=%self.consumer_tag, "cancel");
-        let mut status = self.status.write();
-        self.dispatch(
-            Ok(None),
-            "failed to send cancel to consumer",
-            status.delegate(),
-        );
-        status.cancel();
+        let delegate = {
+            let mut status = self.status.write();
+            let delegate = status.delegate();
+            status.cancel(by_peer);
+            delegate
+        };
+        self.dispatch(Ok(None), "failed to send cancel to consumer", delegate);
     }
 
     pub(crate) fn send_error(&self, error: Error) {
@@ -324,6 +391,45 @@ impl Consumer {
     }
 }
 
+impl PartialEq for Consumer {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for Consumer {}
+
+type CancelResult = (Result<()>, Option<Error>);
+
+#[derive(Clone, Default)]
+pub(crate) struct CancelExchange {
+    outcome: Arc<Mutex<Option<CancelResult>>>,
+    listener: Listener,
+}
+
+impl CancelExchange {
+    pub(crate) fn finish(&self, result: Result<()>, implied: Option<Error>) {
+        *self.outcome.lock().unwrap() = Some((result, implied));
+        self.listener.notify();
+    }
+
+    pub(crate) async fn wait(&self) -> CancelResult {
+        let mut listener = self.listener.clone();
+        future::poll_fn(|cx| {
+            loop {
+                listener.arm();
+                if let Some(result) = self.outcome.lock().unwrap().clone() {
+                    return Poll::Ready(result);
+                }
+                if listener.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+            }
+        })
+        .await
+    }
+}
+
 impl fmt::Debug for Consumer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Consumer");
@@ -347,6 +453,8 @@ impl Drop for Consumer {
 
 struct Inner {
     current_message: Option<Delivery>,
+    abandoned: bool,
+    cancel_exchange: Option<CancelExchange>,
     deliveries_out: Receiver<DeliveryResult>,
     internal_rpc: InternalRPCHandle,
     tag: ShortString,
@@ -360,6 +468,8 @@ impl Inner {
     ) -> Self {
         Self {
             current_message: None,
+            abandoned: false,
+            cancel_exchange: None,
             deliveries_out,
             internal_rpc,
             tag: consumer_tag,
@@ -381,9 +491,11 @@ impl Inner {
         &mut self,
         size: PayloadSize,
         properties: BasicProperties,
+        reservation: Option<crate::limits::Reservation>,
     ) -> Option<Delivery> {
         if let Some(delivery) = self.current_message.as_mut() {
             delivery.properties = properties;
+            delivery.reservation = reservation;
         }
         self.check_new_delivery_complete(size == 0)
     }
@@ -501,6 +613,7 @@ mod test {
             secret_update,
             Frames::default(),
             socket_state.handle(),
+            status.clone(),
         );
         Consumer::new(
             ShortString::from(tag),

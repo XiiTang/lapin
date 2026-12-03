@@ -1,6 +1,7 @@
 use crate::{
     Result,
-    types::{ChannelId, Identifier, PayloadSize, ShortString},
+    consumer::Consumer,
+    types::{ChannelId, Identifier, PayloadSize},
 };
 use std::collections::VecDeque;
 
@@ -13,19 +14,36 @@ impl ChannelReceiverStates {
         self.0.front().unwrap().clone()
     }
 
+    pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {
+        self.0.front().is_some_and(|state| match state {
+            ChannelReceiverState::WillReceiveContent(class, delivery) => {
+                *class == class_id && delivery.retains_content()
+            }
+            ChannelReceiverState::ReceivingContent(..) => false,
+        })
+    }
+
     pub(crate) fn reset(&mut self) {
         self.0.clear()
     }
 
-    pub(crate) fn set_will_receive(&mut self, class_id: Identifier, delivery_cause: DeliveryCause) {
+    pub(crate) fn set_will_receive(
+        &mut self,
+        class_id: Identifier,
+        delivery_cause: DeliveryCause,
+    ) -> Result<()> {
+        if !self.0.is_empty() {
+            return Err(std::io::Error::other("Interleaved AMQP content methods").into());
+        }
         self.0.push_back(ChannelReceiverState::WillReceiveContent(
             class_id,
             delivery_cause,
         ));
+        Ok(())
     }
 
     pub(crate) fn set_content_length<
-        Handler: FnOnce(&DeliveryCause, bool),
+        Handler: FnOnce(&DeliveryCause, bool) -> Result<()>,
         OnInvalidClass: FnOnce(String) -> Result<()>,
         OnError: FnOnce(String) -> Result<()>,
     >(
@@ -42,7 +60,7 @@ impl ChannelReceiverStates {
             self.0.pop_front()
         {
             if expected_class_id == class_id {
-                handler(&delivery_cause, confirm_mode);
+                handler(&delivery_cause, confirm_mode)?;
                 if length > 0 {
                     self.0.push_front(ChannelReceiverState::ReceivingContent(
                         delivery_cause,
@@ -106,7 +124,16 @@ pub(crate) enum ChannelReceiverState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeliveryCause {
-    Consume(ShortString),
+    Consume(Option<Consumer>),
     Get,
     Return,
+}
+
+impl DeliveryCause {
+    pub(crate) fn retains_content(&self) -> bool {
+        match self {
+            Self::Consume(consumer) => consumer.as_ref().is_some_and(Consumer::retains_deliveries),
+            Self::Get | Self::Return => true,
+        }
+    }
 }

@@ -155,14 +155,17 @@ pub use acker::Acker;
 pub use channel::{Channel, options};
 pub use channel_status::{ChannelQos, ChannelState, ChannelStatus};
 pub use configuration::Configuration;
-pub use connection::{Connect, Connection};
+pub use connection::{Connect, Connection, ConnectionDriver};
 pub use connection_builder::{ConnectionBuilder, DefaultConnectionBuilder};
 pub use connection_properties::ConnectionProperties;
 pub use connection_status::{ConnectionState, ConnectionStatus};
 pub use consumer::{Consumer, ConsumerDelegate};
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, RemoteClose, RemoteCloseObserver, Result};
 pub use events::Event;
 pub use exchange::ExchangeKind;
+pub use promise::{
+    Completion, DispatchKey, observe_claimed_dispatch, observe_dispatch, observe_dispatch_with_key,
+};
 pub use publisher_confirm::{Confirmation, PublisherConfirm};
 pub use queue::Queue;
 
@@ -173,7 +176,7 @@ pub mod message;
 /// Runtime selection and helpers.
 pub mod runtime;
 
-use promise::{Promise, PromiseResolver};
+use promise::{Completion as Promise, PromiseResolver};
 
 mod acker;
 mod acknowledgement;
@@ -200,6 +203,7 @@ mod error;
 mod error_holder;
 mod events;
 mod exchange;
+mod frame_size;
 mod frames;
 mod future;
 mod heartbeat;
@@ -207,7 +211,9 @@ mod id_sequence;
 mod internal_rpc;
 mod io_loop;
 mod killswitch;
+mod limits;
 mod listener;
+pub use limits::{OutboundLimit, ReceiveLimits, ResourceLimit};
 mod notifier;
 mod parsing;
 mod promise;
@@ -218,5 +224,6 @@ mod returned_messages;
 mod secret_update;
 mod shared;
 mod socket_state;
+mod task_scope;
 mod thread;
 mod topology;

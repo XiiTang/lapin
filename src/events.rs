@@ -1,127 +1,187 @@
-use crate::{ConnectionStatus, Error};
-use flume::Sender;
+use crate::Error;
+use flume::{Receiver, Sender};
 use futures_core::Stream;
 use std::{
-    collections::VecDeque,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
+const EVENT_QUEUE_MESSAGES: usize = 64;
 #[derive(Clone, Debug)]
-pub(crate) struct Events {
-    inner: Arc<Mutex<Inner>>,
-    status: ConnectionStatus,
-}
+// Wrap in an arc not to tamper with receiver count
+pub(crate) struct Events(Arc<Inner>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Inner {
-    listeners: Vec<Arc<Sender<Event>>>,
-    connected: bool,
-    /// Events not delivered yet, with the listeners registered when each
-    /// was emitted.
-    pending: VecDeque<(Event, Vec<Arc<Sender<Event>>>)>,
-    /// An emitter is delivering `pending`.
-    draining: bool,
+    sender: Sender<Event>,
+    receiver: Receiver<Event>,
+    /// One event that found the queue full. While it is held the I/O loop
+    /// reads and parses nothing, so nothing else from the peer arrives;
+    /// a dequeue moves it in and wakes the loop.
+    held: Mutex<Option<Event>>,
+    rpc: Mutex<Option<crate::internal_rpc::InternalRPCHandle>>,
+    #[cfg(test)]
+    paused_pass: Mutex<Option<Arc<PassGate>>>,
+    #[cfg(test)]
+    parse_stop: Mutex<Option<Arc<PassGate>>>,
 }
 
-struct EventStream {
-    receiver: flume::r#async::RecvStream<'static, Event>,
-    events: Weak<Mutex<Inner>>,
-    sender: Weak<Sender<Event>>,
+/// Holds the I/O loop at the end of its next pass that ends paused, so a
+/// test can release room before the loop's next notification poll.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct PassGate {
+    state: Mutex<(bool, bool)>,
+    changed: std::sync::Condvar,
 }
-
-impl Stream for EventStream {
-    type Item = Event;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Pin::new(&mut self.get_mut().receiver).poll_next(cx)
+#[cfg(test)]
+impl PassGate {
+    pub(crate) fn entered(&self) -> bool {
+        self.state.lock().unwrap().0
     }
-}
-
-impl Drop for EventStream {
-    fn drop(&mut self) {
-        if let Some(events) = self.events.upgrade() {
-            let sender = {
-                let mut inner = events.lock().unwrap_or_else(|e| e.into_inner());
-                inner
-                    .listeners
-                    .iter()
-                    .position(|sender| Weak::ptr_eq(&self.sender, &Arc::downgrade(sender)))
-                    .map(|index| inner.listeners.swap_remove(index))
-            };
-            drop(sender);
+    pub(crate) fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.changed.notify_all();
+    }
+    fn pass(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.0 = true;
+        while !state.1 {
+            state = self.changed.wait(state).unwrap();
         }
     }
 }
 
 impl Events {
-    pub(crate) fn new(status: ConnectionStatus) -> Self {
-        Self {
-            inner: Arc::default(),
-            status,
+    pub(crate) fn new() -> Self {
+        let (sender, receiver) = flume::bounded(EVENT_QUEUE_MESSAGES);
+        Self(Arc::new(Inner {
+            sender,
+            receiver,
+            held: Mutex::new(None),
+            rpc: Mutex::new(None),
+            #[cfg(test)]
+            paused_pass: Mutex::new(None),
+            #[cfg(test)]
+            parse_stop: Mutex::new(None),
+        }))
+    }
+
+    pub(crate) fn bind(&self, rpc: crate::internal_rpc::InternalRPCHandle) {
+        *self.0.rpc.lock().unwrap_or_else(|e| e.into_inner()) = Some(rpc);
+    }
+
+    /// Whether an event waits for room, so the I/O loop must not read.
+    pub(crate) fn held(&self) -> bool {
+        self.0
+            .held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Holds the I/O loop at the end of its next paused pass.
+    #[cfg(test)]
+    pub(crate) fn hold_next_paused_pass(&self) -> Arc<PassGate> {
+        let gate = Arc::new(PassGate::default());
+        *self.0.paused_pass.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Holds the I/O loop where its parsing next stops for a held event,
+    /// before it records the pause.
+    #[cfg(test)]
+    pub(crate) fn hold_next_parse_stop(&self) -> Arc<PassGate> {
+        let gate = Arc::new(PassGate::default());
+        *self.0.parse_stop.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Where the I/O loop's parsing stops for a held event.
+    #[cfg(test)]
+    pub(crate) fn parse_stopped(&self) {
+        let gate = self.0.parse_stop.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass();
+        }
+    }
+
+    /// Where the I/O loop ends a paused pass.
+    #[cfg(test)]
+    pub(crate) fn paused_pass(&self) {
+        let gate = self.0.paused_pass.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.pass();
         }
     }
 
     pub(crate) fn sender(&self) -> EventsSender {
-        EventsSender(self.inner.clone(), self.status.clone())
+        EventsSender(self.0.clone())
     }
 
     pub(crate) fn listener(&self) -> impl Stream<Item = Event> + Send + 'static {
-        let (sender, receiver) = flume::unbounded();
-        let mut inner = self.lock_inner();
-        if inner.connected && self.status.connected() {
-            let _ = sender.send(Event::Connected);
+        EventStream {
+            stream: self.0.receiver.clone().into_stream(),
+            inner: self.0.clone(),
         }
-        let sender = Arc::new(sender);
-        let stream = EventStream {
-            receiver: receiver.into_stream(),
-            events: Arc::downgrade(&self.inner),
-            sender: Arc::downgrade(&sender),
-        };
-        inner.listeners.push(sender);
-        stream
-    }
-
-    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct EventsSender(Arc<Mutex<Inner>>, ConnectionStatus);
-
-impl EventsSender {
-    /// Events are delivered outside the registry lock, in emission order:
-    /// an emitter that finds another one delivering queues its event for it,
-    /// so that the IO thread and the dispatcher, or a listener waker, cannot
-    /// make listeners see concurrent events in different orders.
-    fn send(&self, event: Event) {
-        {
-            let mut inner = self.lock();
-            match event {
-                Event::Connected => inner.connected = true,
-                // Channel errors are broadcast through the same stream but
-                // do not invalidate an established connection's snapshot.
-                Event::Error(_) if !self.1.connected() => inner.connected = false,
-                _ => {}
-            }
-            let listeners = inner.listeners.clone();
-            inner.pending.push_back((event, listeners));
-            if std::mem::replace(&mut inner.draining, true) {
-                return;
-            }
+pub(crate) struct EventsSender(Arc<Inner>);
+struct EventStream {
+    stream: flume::r#async::RecvStream<'static, Event>,
+    inner: Arc<Inner>,
+}
+impl Stream for EventStream {
+    type Item = Event;
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Event>> {
+        let next = Pin::new(&mut self.stream).poll_next(cx);
+        if let Poll::Ready(Some(_)) = &next {
+            self.inner.release_held();
         }
-        let drainer = Drainer(self);
-        while let Some((event, listeners)) = drainer.next() {
-            for sender in &listeners {
-                let _ = sender.send(event.clone());
-            }
+        next
+    }
+}
+
+impl Inner {
+    /// Moves the held event into the room a dequeue made, then wakes the
+    /// I/O loop to read again.
+    fn release_held(&self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(event) = held.take() else {
+            return;
+        };
+        if let Err(flume::TrySendError::Full(event) | flume::TrySendError::Disconnected(event)) =
+            self.sender.try_send(event)
+        {
+            *held = Some(event);
+            return;
+        }
+        drop(held);
+        if let Some(rpc) = &*self.rpc.lock().unwrap_or_else(|e| e.into_inner()) {
+            rpc.wake();
         }
     }
+}
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+impl EventsSender {
+    fn send(&self, event: Event) {
+        // Only readers outside Events take notifications.
+        if self.0.sender.receiver_count() <= 1 {
+            return;
+        }
+        let mut held = self.0.held.lock().unwrap_or_else(|e| e.into_inner());
+        // Ordinary events come from the reader, which pauses on a held
+        // event. A terminal notification can arrive independently and is
+        // optional when the retained event prefix has no room.
+        if held.is_none()
+            && let Err(flume::TrySendError::Full(event)) = self.0.sender.try_send(event)
+            && !matches!(event, Event::Error(_))
+        {
+            *held = Some(event);
+        }
     }
 
     pub(crate) fn connected(&self) {
@@ -145,29 +205,6 @@ impl EventsSender {
     }
 }
 
-/// Takes the pending events one by one, and gives the delivery up when none
-/// is left or when a listener waker panics.
-struct Drainer<'a>(&'a EventsSender);
-
-impl Drainer<'_> {
-    fn next(&self) -> Option<(Event, Vec<Arc<Sender<Event>>>)> {
-        let mut inner = self.0.lock();
-        let next = inner.pending.pop_front();
-        if next.is_none() {
-            inner.draining = false;
-        }
-        next
-    }
-}
-
-impl Drop for Drainer<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.0.lock().draining = false;
-        }
-    }
-}
-
 /// A connection-level event delivered via [`Connection::events_listener`].
 ///
 /// The stream produced by [`Connection::events_listener`] emits these values
@@ -187,194 +224,49 @@ pub enum Event {
     /// The broker has changed the allowed flow direction.
     /// `true` means publishing is permitted; `false` means it is paused.
     SendFlow(bool),
-    /// An error occurred on the connection.
+    /// An error occurred on the connection. A full queue may omit this
+    /// notification. The selected error is available on ConnectionStatus.
     Error(Error),
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, Events};
-    use crate::{ConnectionState, ConnectionStatus, Error};
-    use futures_lite::{StreamExt, future::block_on};
-    use std::{
-        future::Future,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
-        task::{Context, Wake, Waker},
-    };
-
-    #[test]
-    fn events_reach_every_listener_and_late_listeners_see_connection() {
-        let status = ConnectionStatus::default();
-        let events = Events::new(status.clone());
-        let mut first = events.listener();
-        let mut second = events.listener();
-        status.set_state(ConnectionState::Connected);
-        events.sender().connected();
-
-        assert!(matches!(block_on(first.next()), Some(Event::Connected)));
-        assert!(matches!(block_on(second.next()), Some(Event::Connected)));
-
-        let mut late = events.listener();
-        assert!(matches!(block_on(late.next()), Some(Event::Connected)));
-
-        status.set_state(ConnectionState::Closed);
-        let mut closed = events.listener();
-        let mut next = std::pin::pin!(closed.next());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-    }
-
-    #[test]
-    fn channel_errors_preserve_connected_for_late_listeners() {
-        let status = ConnectionStatus::default();
-        let events = Events::new(status.clone());
-        status.set_state(ConnectionState::Connected);
-        events.sender().connected();
-        events.sender().error(Error::other("channel closed"));
-
-        let mut listener = events.listener();
-        let mut next = std::pin::pin!(listener.next());
-        let mut cx = Context::from_waker(Waker::noop());
+    use super::*;
+    #[tokio::test]
+    async fn a_full_event_queue_holds_one_ordinary_event_and_omits_the_error_copy() {
+        use futures_lite::{StreamExt, future::poll_once};
+        let events = Events::new();
+        let mut listener = Box::pin(events.listener());
+        for _ in 0..EVENT_QUEUE_MESSAGES {
+            events.sender().connection_unblocked();
+        }
+        events
+            .sender()
+            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        assert!(!events.held());
+        events.sender().send_flow(true);
+        assert!(events.held());
+        events
+            .sender()
+            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        for _ in 0..EVENT_QUEUE_MESSAGES {
+            assert!(matches!(
+                poll_once(listener.next()).await,
+                Some(Some(Event::ConnectionUnblocked))
+            ));
+        }
         assert!(matches!(
-            next.as_mut().poll(&mut cx),
-            std::task::Poll::Ready(Some(Event::Connected))
+            poll_once(listener.next()).await,
+            Some(Some(Event::SendFlow(true)))
         ));
-
-        status.set_state(ConnectionState::Error);
-        events.sender().error(Error::other("connection failed"));
-        let mut listener = events.listener();
-        let mut next = std::pin::pin!(listener.next());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-    }
-
-    #[test]
-    fn dropped_listeners_are_pruned_immediately() {
-        let events = Events::new(ConnectionStatus::default());
-        for _ in 0..100 {
-            drop(events.listener());
-            assert!(events.lock_inner().listeners.is_empty());
-        }
-    }
-
-    #[test]
-    fn listeners_end_after_all_event_producers_are_dropped() {
-        let events = Events::new(ConnectionStatus::default());
-        let sender = events.sender();
-        let mut listener = events.listener();
-        sender.connected();
-        drop(events);
-
-        assert!(matches!(block_on(listener.next()), Some(Event::Connected)));
-        let mut next = std::pin::pin!(listener.next());
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(next.as_mut().poll(&mut cx).is_pending());
-        drop(sender);
+        assert!(!events.held());
+        assert!(poll_once(listener.next()).await.is_none());
+        events
+            .sender()
+            .error(crate::ErrorKind::MissingHeartbeatError.into());
         assert!(matches!(
-            next.as_mut().poll(&mut cx),
-            std::task::Poll::Ready(None)
+            poll_once(listener.next()).await,
+            Some(Some(Event::Error(error))) if matches!(error.kind(), crate::ErrorKind::MissingHeartbeatError)
         ));
-    }
-
-    #[test]
-    fn every_listener_sees_events_in_emission_order() {
-        struct EmitOnWake {
-            events: Events,
-            emitted: AtomicBool,
-        }
-
-        impl Wake for EmitOnWake {
-            fn wake(self: Arc<Self>) {
-                if !self.emitted.swap(true, Ordering::SeqCst) {
-                    self.events.sender().connection_unblocked();
-                }
-            }
-        }
-
-        // The listener channel wakes its receiver under its own lock, so an
-        // emission straight from the waker would never return.
-        let (done, finished) = std::sync::mpsc::channel();
-        let test = std::thread::spawn(move || {
-            let events = Events::new(ConnectionStatus::default());
-            let mut first = events.listener();
-            let mut second = events.listener();
-            let emit_on_wake = Arc::new(EmitOnWake {
-                events: events.clone(),
-                emitted: AtomicBool::new(false),
-            });
-            let waker = Waker::from(emit_on_wake.clone());
-            {
-                let mut next = std::pin::pin!(first.next());
-                assert!(
-                    next.as_mut()
-                        .poll(&mut Context::from_waker(&waker))
-                        .is_pending()
-                );
-            }
-            // Delivering this to the first listener emits another event.
-            events.sender().connection_blocked("memory".into());
-            assert!(emit_on_wake.emitted.load(Ordering::SeqCst));
-            for listener in [&mut first, &mut second] {
-                assert!(matches!(
-                    block_on(listener.next()),
-                    Some(Event::ConnectionBlocked(_))
-                ));
-                assert!(matches!(
-                    block_on(listener.next()),
-                    Some(Event::ConnectionUnblocked)
-                ));
-            }
-            done.send(()).unwrap();
-        });
-        assert!(
-            !matches!(
-                finished.recv_timeout(std::time::Duration::from_secs(5)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ),
-            "event delivery deadlocked"
-        );
-        test.join().unwrap();
-    }
-
-    #[test]
-    fn event_waker_can_register_and_drop_another_listener() {
-        struct RegisterOnWake {
-            events: Events,
-            called: AtomicBool,
-        }
-
-        impl Wake for RegisterOnWake {
-            fn wake(self: Arc<Self>) {
-                drop(self.events.listener());
-                self.called.store(true, Ordering::SeqCst);
-            }
-        }
-
-        for drop_listener in [false, true] {
-            let events = Events::new(ConnectionStatus::default());
-            let mut listener = events.listener();
-            let register_on_wake = Arc::new(RegisterOnWake {
-                events: events.clone(),
-                called: AtomicBool::new(false),
-            });
-            let waker = Waker::from(register_on_wake.clone());
-            let mut cx = Context::from_waker(&waker);
-            {
-                let mut next = std::pin::pin!(listener.next());
-                assert!(next.as_mut().poll(&mut cx).is_pending());
-            }
-
-            if drop_listener {
-                drop(listener);
-                assert!(events.lock_inner().listeners.is_empty());
-            } else {
-                events.sender().connected();
-                assert_eq!(events.lock_inner().listeners.len(), 1);
-                assert!(matches!(block_on(listener.next()), Some(Event::Connected)));
-            }
-            assert!(register_on_wake.called.load(Ordering::SeqCst));
-        }
     }
 }

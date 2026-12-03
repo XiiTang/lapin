@@ -1,13 +1,13 @@
+use crate::error::ReceivedClose;
 use crate::{
-    Error, ErrorKind, Result,
+    ConnectionStatus, Error, ErrorKind, Result,
     channel_receiver_state::{ChannelReceiverStates, DeliveryCause},
     channel_recovery_context::ChannelRecoveryContext,
-    error_holder::ErrorHolder,
     internal_rpc::InternalRPCHandle,
     killswitch::KillSwitch,
     notifier::Notifier,
     topology::ChannelDefinition,
-    types::{ChannelId, Identifier, PayloadSize, ShortUInt},
+    types::{ChannelId, Identifier, PayloadSize},
 };
 use std::{
     fmt,
@@ -23,9 +23,34 @@ use tracing::trace;
 #[derive(Clone)]
 pub struct ChannelStatus(Arc<RwLock<Inner>>);
 
+pub(crate) struct GenerationGuard<'a> {
+    _guard: RwLockReadGuard<'a, Inner>,
+}
 impl ChannelStatus {
-    pub(crate) fn new(id: ChannelId, internal_rpc: InternalRPCHandle) -> Self {
-        Self(Arc::new(RwLock::new(Inner::new(id, internal_rpc))))
+    pub(crate) fn guard_generation(
+        &self,
+        expected: Option<u64>,
+    ) -> Result<Option<GenerationGuard<'_>>> {
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+        let guard = self.read();
+        if guard.generation != expected {
+            return Err(ErrorKind::StaleGeneration.into());
+        }
+        Ok(Some(GenerationGuard { _guard: guard }))
+    }
+
+    pub(crate) fn new(
+        id: ChannelId,
+        internal_rpc: InternalRPCHandle,
+        connection_status: ConnectionStatus,
+    ) -> Self {
+        Self(Arc::new(RwLock::new(Inner::new(
+            id,
+            internal_rpc,
+            connection_status,
+        ))))
     }
 
     /// Returns `true` if the channel is in the process of opening (not yet ready).
@@ -40,7 +65,13 @@ impl ChannelStatus {
         [ChannelState::Closing, ChannelState::Reconnecting].contains(&self.read().state)
     }
 
-    /// Returns `true` if the channel is in [`ChannelState::Connected`] and ready for use.
+    /// Generation of delivery tags and transaction state; changes before recovery.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.read().generation
+    }
+
+    /// Whether this channel currently permits protocol operations.
     #[must_use]
     pub fn connected(&self) -> bool {
         self.read().state == ChannelState::Connected
@@ -89,50 +120,30 @@ impl ChannelStatus {
         inner.finalize_connection();
     }
 
-    /// Returns the quality-of-service settings currently applied to this channel.
-    ///
-    /// These are the settings the broker has confirmed through
-    /// [`Channel::basic_qos`](crate::Channel::basic_qos); they are replayed as-is
-    /// when the channel is recovered.
-    #[must_use]
-    pub fn qos(&self) -> ChannelQos {
-        self.read().qos
-    }
-
-    pub(crate) fn set_qos(&self, prefetch_count: ShortUInt, global: bool) {
-        let mut inner = self.write();
-        if global {
-            inner.qos.global_prefetch_count = Some(prefetch_count);
-        } else {
-            inner.qos.prefetch_count = Some(prefetch_count);
-        }
-        trace!(prefetch_count, global, "QoS updated");
-    }
-
     pub(crate) fn set_state(&self, state: ChannelState) {
         self.write().state = state;
     }
 
     pub(crate) fn state_error(&self, context: &'static str) -> Error {
         let inner = self.read();
-        let error = Error::from(ErrorKind::InvalidChannelState(inner.state, context));
+        let error = Error::from(ErrorKind::InvalidChannelState(inner.state, context))
+            .with_remote_close(inner.remote_close());
         if inner.state == ChannelState::Reconnecting {
             return error.with_notifier(inner.notifier());
         }
         error
     }
 
-    pub(crate) fn set_reconnecting(&self, error: Error, topology: ChannelDefinition) -> Error {
-        self.write().set_reconnecting(error, topology)
+    pub(crate) fn set_remote_close(&self, close: Arc<ReceivedClose>) -> Arc<ReceivedClose> {
+        self.write().remote_close.get_or_insert(close).clone()
     }
 
-    /// Makes every acker of this channel's deliveries so far unusable, and records `error` as the
-    /// reason. The first error recorded is kept: it is the one that ended the channel.
-    ///
-    /// Callers poison the ackers before changing the channel's state. An ack that then fails on
-    /// the new state is sure to find the reason recorded.
-    pub(crate) fn poison_ackers(&self, error: Error) {
-        let _ = self.read().ackers.set(error);
+    pub(crate) fn remote_close(&self) -> Option<Arc<ReceivedClose>> {
+        self.read().remote_close()
+    }
+
+    pub(crate) fn set_reconnecting(&self, error: Error, topology: ChannelDefinition) -> Error {
+        self.write().set_reconnecting(error, topology)
     }
 
     pub(crate) fn auto_close(&self, id: ChannelId) -> bool {
@@ -148,16 +159,20 @@ impl ChannelStatus {
         &self,
         class_id: Identifier,
         delivery_cause: DeliveryCause,
-    ) -> ErrorHolder {
+    ) -> Result<KillSwitch> {
         let mut inner = self.write();
         inner
             .receiver_state
-            .set_will_receive(class_id, delivery_cause);
-        inner.ackers.clone()
+            .set_will_receive(class_id, delivery_cause)?;
+        Ok(inner.killswitch.clone())
+    }
+
+    pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {
+        self.read().receiver_state.retains_content(class_id)
     }
 
     pub(crate) fn set_content_length<
-        Handler: FnOnce(&DeliveryCause, bool),
+        Handler: FnOnce(&DeliveryCause, bool) -> Result<()>,
         OnInvalidClass: FnOnce(String) -> Result<()>,
         OnError: FnOnce(String) -> Result<()>,
     >(
@@ -203,6 +218,10 @@ impl ChannelStatus {
         self.write().send_flow = flow;
     }
 
+    pub(crate) fn flow(&self) -> bool {
+        self.read().send_flow
+    }
+
     fn read(&self) -> RwLockReadGuard<'_, Inner> {
         self.0.read().unwrap_or_else(|e| e.into_inner())
     }
@@ -210,19 +229,6 @@ impl ChannelStatus {
     fn write(&self) -> RwLockWriteGuard<'_, Inner> {
         self.0.write().unwrap_or_else(|e| e.into_inner())
     }
-}
-
-/// The quality-of-service settings applied to a channel.
-///
-/// `prefetch_size` is not part of this struct: lapin always sends `0` (no
-/// limit) for it, as RabbitMQ does not implement it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct ChannelQos {
-    /// Per-consumer prefetch count (`global: false`), if it has been set.
-    pub prefetch_count: Option<ShortUInt>,
-    /// Channel-wide prefetch count (`global: true`), if it has been set.
-    pub global_prefetch_count: Option<ShortUInt>,
 }
 
 /// The lifecycle state of an AMQP channel.
@@ -251,7 +257,6 @@ impl fmt::Debug for ChannelStatus {
                 .field("state", &inner.state)
                 .field("receiver_state", &inner.receiver_state)
                 .field("confirm", &inner.confirm)
-                .field("qos", &inner.qos)
                 .field("send_flow", &inner.send_flow);
         }
         debug.finish()
@@ -260,36 +265,50 @@ impl fmt::Debug for ChannelStatus {
 
 struct Inner {
     id: ChannelId,
+    generation: u64,
     confirm: bool,
-    qos: ChannelQos,
     send_flow: bool,
     state: ChannelState,
     receiver_state: ChannelReceiverStates,
     recovery_context: Option<ChannelRecoveryContext>,
-    /// Gates this incarnation's internal RPC commands. Killed when the channel starts recovering.
     killswitch: KillSwitch,
-    /// Poisons the ackers of this incarnation's deliveries. Set to the channel's error when the
-    /// channel starts recovering, is closed, or fails.
-    ackers: ErrorHolder,
     internal_rpc: InternalRPCHandle,
+    connection_status: ConnectionStatus,
+    remote_close: Option<Arc<ReceivedClose>>,
 }
 
 impl Inner {
-    fn new(id: ChannelId, internal_rpc: InternalRPCHandle) -> Self {
+    fn new(
+        id: ChannelId,
+        internal_rpc: InternalRPCHandle,
+        connection_status: ConnectionStatus,
+    ) -> Self {
         let this = Self {
             id,
+            generation: 0,
             confirm: false,
-            qos: ChannelQos::default(),
             send_flow: true,
             state: ChannelState::default(),
             receiver_state: ChannelReceiverStates::default(),
             recovery_context: None,
             killswitch: KillSwitch::default(),
-            ackers: ErrorHolder::default(),
             internal_rpc,
+            connection_status,
+            remote_close: None,
         };
         this.update_rpc_status();
         this
+    }
+
+    fn remote_close(&self) -> Option<Arc<ReceivedClose>> {
+        self.remote_close
+            .clone()
+            .or_else(|| self.connection_status.remote_close())
+            .or_else(|| {
+                self.recovery_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.cause().remote_close_shared())
+            })
     }
 
     fn update_rpc_status(&self) {
@@ -298,11 +317,14 @@ impl Inner {
     }
 
     fn set_reconnecting(&mut self, error: Error, topology: ChannelDefinition) -> Error {
+        if self.state != ChannelState::Reconnecting {
+            self.remote_close = None;
+            self.generation = self.generation.saturating_add(1);
+        }
         self.state = ChannelState::Reconnecting;
-        self.send_flow = true;
         std::mem::take(&mut self.killswitch).kill();
         self.receiver_state.reset();
-        let cause = match self.recovery_context.as_ref() {
+        match self.recovery_context.as_ref() {
             Some(ctx) => ctx.cause(),
             None => {
                 let ctx = ChannelRecoveryContext::new(error, topology);
@@ -310,9 +332,7 @@ impl Inner {
                 self.recovery_context = Some(ctx);
                 error
             }
-        };
-        let _ = std::mem::take(&mut self.ackers).set(cause.clone());
-        cause
+        }
     }
 
     pub(crate) fn finalize_connection(&mut self) {

@@ -1,10 +1,10 @@
 use crate::{
-    AsyncTcpStream, ConnectionProperties, ConnectionStatus, Error, Event, Promise, Result,
-    channel::{Channel, Reply, Sendable},
+    ConnectionProperties, ConnectionStatus, Error, Event, Promise, Result,
+    channel::{Channel, Reply},
     channels::Channels,
     configuration::Configuration,
     connection_closer::ConnectionCloser,
-    connection_step::ConnectionStep,
+    connection_step::{ConnectionStep, HandshakeResolver},
     events::Events,
     frames::{ExpectedReply, Frames},
     heartbeat::Heartbeat,
@@ -15,14 +15,14 @@ use crate::{
     socket_state::SocketState,
     tcp::{AMQPUriTcpExt, OwnedTLSConfig},
     thread::ThreadHandle,
-    types::{LongString, ReplyCode, ShortString},
+    types::{ChannelId, DeliveryTag, LongString, ReplyCode, ShortString},
     uri::AMQPUri,
 };
 use amq_protocol::frame::{AMQPFrame, ProtocolVersion};
 use async_rs::{Runtime, traits::*};
 use async_trait::async_trait;
 use futures_core::Stream;
-use std::{fmt, future::Future, sync::Arc};
+use std::{collections::BTreeMap, fmt, sync::Arc};
 use tracing::trace;
 
 /// A TCP connection to the AMQP server.
@@ -41,29 +41,90 @@ pub struct Connection {
     closer: Arc<ConnectionCloser>,
 }
 
-struct PendingConnectGuard {
-    internal_rpc: InternalRPCHandle,
-    status: ConnectionStatus,
-    armed: bool,
+struct ConnectorControl {
+    force_stop: crate::killswitch::KillSwitch,
+    channels: Channels,
+    thread: ThreadHandle,
+    waker: crate::socket_state::SocketStateHandle,
+    rpc: InternalRPCHandle,
+    tasks: crate::task_scope::TaskScope,
 }
+impl ConnectorControl {
+    fn stop(&self) {
+        if self.force_stop.kill() {
+            self.channels.stop_supplied_driver();
+            self.tasks.stop();
+            self.rpc.stop();
+            self.waker.wake();
+        }
+    }
+}
+/// Owner of the physical driver created by `Connection::from_stream`.
+/// Stop and join it before dropping the supplied async task scope. Dropping
+/// this owner requests an immediate stop; it never emits AMQP cleanup commands.
+pub struct ConnectionDriver(ConnectorControl);
+impl ConnectionDriver {
+    /// Permanently stop native frame ingress and return each channel's final
+    /// incoming delivery-tag high-water mark (an absent channel has mark zero).
+    /// Consumer and basic.get tags share a mark; publisher confirms do not.
+    /// Reusing a native channel id starts a fresh mark before freeze. Use with
+    /// automatic recovery disabled for one physical generation per owner.
+    ///
+    /// This joins any in-flight native dispatch. Complete consumer/get results
+    /// already accepted remain available with their original generation and
+    /// tags. Partial messages cannot complete after this fence. The hook sends
+    /// no settlement or close and does not itself stop I/O or resolve pending
+    /// operations. Stop and join this owner after taking the snapshot, before
+    /// admitting replacement data. Freezing an already stopped/failed candidate
+    /// also retains its marks. There is no unfreeze or reset for this owner.
+    #[must_use]
+    pub fn freeze_ingress(&self) -> BTreeMap<ChannelId, DeliveryTag> {
+        self.0.channels.freeze_ingress()
+    }
 
-impl Drop for PendingConnectGuard {
+    /// Stop physical I/O immediately without sending protocol cleanup.
+    pub fn stop(&self) {
+        self.0.stop();
+    }
+    /// Clone a stop callback for an external cancellation/deadline watcher.
+    pub fn stop_handle(&self) -> impl Fn() + Clone + Send + Sync + 'static {
+        let force = self.0.force_stop.clone();
+        let channels = self.0.channels.clone();
+        let tasks = self.0.tasks.clone();
+        let rpc = self.0.rpc.clone();
+        let waker = self.0.waker.clone();
+        move || {
+            if force.kill() {
+                channels.stop_supplied_driver();
+                tasks.stop();
+                rpc.stop();
+                waker.wake();
+            }
+        }
+    }
+    /// Whether physical I/O and all scoped async tasks have exited.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.0.thread.is_finished() && self.0.tasks.is_finished()
+    }
+    /// Join physical I/O and all scoped async tasks. Call on a blocking worker after stop.
+    pub fn join(self) -> Result<()> {
+        let result = self.0.thread.wait("supplied AMQP driver");
+        self.0.tasks.stop();
+        self.0.tasks.wait();
+        result
+    }
+}
+impl fmt::Debug for ConnectionDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionDriver")
+            .field("finished", &self.is_finished())
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for ConnectionDriver {
     fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        // Open-Ok may have resolved the connect future before it was polled
-        // again: the broker completed that connection, close it gracefully.
-        if self.status.connected() {
-            self.internal_rpc.close_dropped_connection();
-            return;
-        }
-        if !self.status.closed() && !self.status.closing() && !self.status.errored() {
-            let error = Error::other("connection attempt canceled");
-            self.internal_rpc
-                .init_connection_shutdown(error.clone(), None);
-            self.internal_rpc.set_connection_error(error);
-        }
+        self.0.stop();
     }
 }
 
@@ -93,6 +154,9 @@ impl Connection {
     ) -> Self {
         let conn = Self::new(configuration, status, internal_rpc, events);
         conn.closer.noop();
+        conn.internal_rpc
+            .explicit_close
+            .store(true, std::sync::atomic::Ordering::Release);
         conn
     }
 
@@ -185,16 +249,35 @@ impl Connection {
     /// an error if the connection is not in the [`crate::ConnectionState::Connected`]
     /// state or if the channel limit negotiated with the server has been reached.
     pub async fn create_channel(&self) -> Result<Channel> {
+        self.create_channel_completion()?.await
+    }
+
+    /// Admit this operation and expose its native completion receiver.
+    pub fn create_channel_completion(&self) -> Result<crate::Completion<Channel>> {
+        self.create_channel_completion_observed(None)
+    }
+    /// Install this channel's immutable receive observer before open dispatch.
+    pub fn create_channel_completion_with_close_observer(
+        &self,
+        observer: Arc<dyn crate::RemoteCloseObserver>,
+    ) -> Result<crate::Completion<Channel>> {
+        self.create_channel_completion_observed(Some(observer))
+    }
+    fn create_channel_completion_observed(
+        &self,
+        observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
+    ) -> Result<crate::Completion<Channel>> {
         self.status.ensure_connected()?;
-        self.internal_rpc.create_channel(self.closer.clone()).await
+        Ok(self
+            .internal_rpc
+            .create_channel_completion(self.closer.clone(), observer))
     }
 
     /// Return a [`Stream`] of connection-level [`Event`]s.
     ///
     /// Events include connection establishment, broker-initiated flow control,
-    /// and errors. Call this multiple times to fan out events to several
-    /// listeners. A listener created after connection establishment
-    /// immediately receives `Event::Connected` while the connection is open.
+    /// and errors. Clone the stream or call this multiple times to fan-out to
+    /// several listeners.
     pub fn events_listener(&self) -> impl Stream<Item = Event> + Send + 'static {
         self.events.listener()
     }
@@ -230,14 +313,28 @@ impl Connection {
     ///
     /// Sends `Connection.Close` to the broker and waits for `Connection.Close-Ok`.
     /// `reply_code` should be `200` and `reply_text` `"OK"` for a normal shutdown.
-    /// Returns an error if the connection is not in [`crate::ConnectionState::Connected`].
+    /// An admitted protocol rejection keeps its verdict and abandons its pending
+    /// close write. Otherwise the connection must be connected.
     pub async fn close(&self, reply_code: ReplyCode, reply_text: ShortString) -> Result<()> {
-        self.status.ensure_connected()?;
-        // Fail only this call, before the connection starts closing.
-        reply_text.check_sendable()?;
-        self.internal_rpc
-            .close_connection_checked(reply_code, reply_text, 0, 0)
-            .await
+        self.close_completion(reply_code, reply_text)?.await
+    }
+
+    /// Admit this operation and expose its native completion receiver.
+    pub fn close_completion(
+        &self,
+        reply_code: ReplyCode,
+        reply_text: ShortString,
+    ) -> Result<crate::Completion<()>> {
+        if let Some(error) = self.status.rejection() {
+            if self.status.errored() {
+                return Err(error);
+            }
+        } else {
+            self.status.ensure_connected()?;
+        }
+        Ok(self
+            .internal_rpc
+            .close_connection_checked_completion(reply_code, reply_text, 0, 0))
     }
 
     /// Update the authentication secret (e.g. rotate an OAuth2 token).
@@ -248,8 +345,19 @@ impl Connection {
     ///
     /// [`auth::TokenAuthProvider`]: crate::auth::TokenAuthProvider
     pub async fn update_secret(&self, new_secret: LongString, reason: ShortString) -> Result<()> {
+        self.update_secret_completion(new_secret, reason)?.await
+    }
+
+    /// Admit this operation and expose its native completion receiver.
+    pub fn update_secret_completion(
+        &self,
+        new_secret: LongString,
+        reason: ShortString,
+    ) -> Result<crate::Completion<()>> {
         self.status.ensure_connected()?;
-        self.internal_rpc.update_secret(new_secret, reason).await
+        Ok(self
+            .internal_rpc
+            .update_secret_completion(new_secret, reason))
     }
 
     /// Low-level entry point for custom transport implementations.
@@ -257,18 +365,28 @@ impl Connection {
     /// Drives the AMQP handshake over a transport supplied by the `connect`
     /// closure. Prefer one of the higher-level `connect*` methods unless you
     /// are wrapping a non-standard socket type.
-    pub async fn connector<RK: RuntimeKit + Clone + Send + 'static>(
+    pub async fn connector<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
         uri: AMQPUri,
         runtime: Runtime<RK>,
-        connect: impl AsyncFn(
-            AMQPUri,
-            Runtime<RK>,
-        ) -> Result<AsyncTcpStream<<RK as Reactor>::TcpStream>>
-        + Send
-        + Sync
-        + 'static,
+        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
         options: ConnectionProperties,
     ) -> Result<Self> {
+        let (conn, channel0, _control) = Self::connector_parts(uri, runtime, connect, options)?;
+        conn.start(channel0).await
+    }
+
+    fn connector_parts<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
+        options: ConnectionProperties,
+    ) -> Result<(Self, Channel, ConnectorControl)> {
         let configuration = Configuration::new(&uri, options);
         let status = ConnectionStatus::new(&uri);
         let frames = Frames::default();
@@ -285,8 +403,10 @@ impl Connection {
             secret_update,
             frames.clone(),
             socket_state.handle(),
+            status.clone(),
         );
-        let events = Events::new(status.clone());
+        let events = Events::new();
+        events.bind(internal_rpc.handle());
         let channels = Channels::new(
             configuration.clone(),
             status.clone(),
@@ -297,6 +417,15 @@ impl Connection {
         );
         let channel0 = channels.channel0();
         let conn = Connection::new(configuration, status, internal_rpc.handle(), events);
+        let force_stop = crate::killswitch::KillSwitch::default();
+        let control = ConnectorControl {
+            force_stop: force_stop.clone(),
+            channels: channels.clone(),
+            thread: conn.io_loop.clone(),
+            waker: socket_state.handle(),
+            rpc: internal_rpc.handle(),
+            tasks: internal_rpc.handle().task_scope.clone(),
+        };
         let io_loop = IoLoop::new(
             conn.status.clone(),
             conn.configuration.negotiated_config.clone(),
@@ -309,24 +438,153 @@ impl Connection {
             connect,
             uri,
             conn.configuration().backoff,
+            force_stop,
         );
 
         internal_rpc.start(channels);
         conn.io_loop.register(io_loop.start()?);
-        conn.start(channel0).await
+        Ok((conn, channel0, control))
+    }
+
+    /// Use exactly one caller-owned stream and an explicit authentication provider.
+    /// The returned owner exists before negotiation is polled, so failed or
+    /// canceled handshakes can be stopped and joined as well. The supplied
+    /// runtime owns all async tasks. No DNS, TLS, reconnection, implicit
+    /// connection close or token refresh is selected by this entry point.
+    pub fn from_stream<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        stream: S,
+        options: ConnectionProperties,
+    ) -> Result<(ConnectionDriver, impl Future<Output = Result<Self>> + Send)> {
+        let (owner, conn, channel0) = Self::from_stream_parts(uri, runtime, stream, options)?;
+        Ok((owner, conn.start(channel0)))
+    }
+
+    /// Admit a supplied handshake and expose its native completion receiver.
+    pub fn from_stream_completion<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        stream: S,
+        options: ConnectionProperties,
+    ) -> Result<(ConnectionDriver, crate::Completion<Self>)> {
+        let (owner, conn, channel0) = Self::from_stream_parts(uri, runtime, stream, options)?;
+        Ok((owner, conn.start_completion(channel0)?))
+    }
+
+    fn from_stream_parts<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        stream: S,
+        mut options: ConnectionProperties,
+    ) -> Result<(ConnectionDriver, Self, Channel)> {
+        if options.auto_recover
+            || options
+                .auth_provider
+                .as_ref()
+                .is_none_or(|provider| provider.valid_for().is_some())
+        {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"supplied AMQP transport requires explicit authentication without automatic recovery or refresh").into());
+        }
+        options.backoff = backon::ExponentialBuilder::default().with_max_times(0);
+        let stream = std::sync::Mutex::new(Some(stream));
+        let connect = async move |_: AMQPUri, _: Runtime<RK>| {
+            stream
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotConnected,
+                        "supplied AMQP transport was already consumed",
+                    )
+                    .into()
+                })
+        };
+        let (conn, channel0, control) = Self::connector_parts(uri, runtime, connect, options)?;
+        conn.closer.noop();
+        conn.internal_rpc
+            .explicit_close
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok((ConnectionDriver(control), conn, channel0))
+    }
+
+    /// Start a caller-owned connector under declared retry and recovery policy.
+    /// Every connection attempt invokes the supplied closure. No built-in DNS/TLS
+    /// is used. An explicit provider is required and automatic token refresh is forbidden.
+    pub fn from_connector<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
+        options: ConnectionProperties,
+    ) -> Result<(ConnectionDriver, impl Future<Output = Result<Self>> + Send)> {
+        let (owner, conn, channel0) = Self::from_connector_parts(uri, runtime, connect, options)?;
+        Ok((owner, conn.start(channel0)))
+    }
+
+    /// Admit a supplied handshake and expose its native completion receiver.
+    pub fn from_connector_completion<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
+        options: ConnectionProperties,
+    ) -> Result<(ConnectionDriver, crate::Completion<Self>)> {
+        let (owner, conn, channel0) = Self::from_connector_parts(uri, runtime, connect, options)?;
+        Ok((owner, conn.start_completion(channel0)?))
+    }
+
+    fn from_connector_parts<
+        RK: RuntimeKit + Clone + Send + 'static,
+        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
+    >(
+        uri: AMQPUri,
+        runtime: Runtime<RK>,
+        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
+        options: ConnectionProperties,
+    ) -> Result<(ConnectionDriver, Self, Channel)> {
+        if options
+            .auth_provider
+            .as_ref()
+            .is_none_or(|p| p.valid_for().is_some())
+        {
+            return Err(std::io::Error::other(
+                "supplied connector requires explicit authentication without token refresh",
+            )
+            .into());
+        }
+        let (conn, channel0, control) = Self::connector_parts(uri, runtime, connect, options)?;
+        conn.closer.noop();
+        conn.internal_rpc
+            .explicit_close
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok((ConnectionDriver(control), conn, channel0))
     }
 
     pub(crate) async fn start(self, channel0: Channel) -> Result<Self> {
-        let (promise, resolver) = Promise::new("ProtocolHeader");
+        self.start_completion(channel0)?.await
+    }
+
+    pub(crate) fn start_completion(self, channel0: Channel) -> Result<Promise<Self>> {
+        let (promise, resolver) = HandshakeResolver::new();
+        self.status.set_handshake(&resolver);
 
         trace!("Set connection as connecting");
         self.status.clone().set_connecting()?;
-
-        let mut guard = PendingConnectGuard {
-            internal_rpc: self.internal_rpc.clone(),
-            status: self.status.clone(),
-            armed: true,
-        };
 
         trace!("Sending protocol header to server");
         channel0.send_frame(
@@ -340,12 +598,7 @@ impl Connection {
         );
 
         trace!("Sent protocol header to server, waiting for connection flow");
-        let result = promise.await;
-        if let Ok(connection) = &result {
-            guard.armed = false;
-            connection.closer.activate();
-        }
-        result
+        Ok(promise)
     }
 }
 
@@ -399,36 +652,13 @@ impl Connect for AMQPUri {
             self,
             runtime,
             async move |uri, runtime| {
-                let connect = async {
-                    AMQPUriTcpExt::connect_with_config_async(&uri, config.as_ref(), &runtime)
-                        .await
-                        .map_err(|err| Error::io(err, &runtime))
-                };
-                with_connection_timeout(uri.query.connection_timeout(), &runtime, connect).await
+                AMQPUriTcpExt::connect_with_config_async(&uri, config.as_ref(), &runtime)
+                    .await
+                    .map_err(|err| Error::io(err, &runtime))
             },
             options,
         )
         .await
-    }
-}
-
-async fn with_connection_timeout<RK, T, F>(
-    timeout: Option<std::time::Duration>,
-    runtime: &Runtime<RK>,
-    connect: F,
-) -> Result<T>
-where
-    RK: RuntimeKit,
-    F: Future<Output = Result<T>>,
-{
-    if let Some(timeout) = timeout {
-        let deadline = async {
-            runtime.sleep(timeout).await;
-            Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
-        };
-        runtime::race(connect, deadline).await
-    } else {
-        connect.await
     }
 }
 
@@ -448,14 +678,18 @@ impl Connect for &str {
 }
 
 #[cfg(test)]
+mod memory_limit_tests;
+#[cfg(test)]
+mod receive_pause_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Promise;
     use crate::{
-        Acker, BasicProperties, ChannelQos, ChannelState, ConnectionProperties, ConnectionState,
-        ErrorKind,
+        BasicProperties, ChannelState, ConnectionProperties, ConnectionState, ErrorKind,
         channel_receiver_state::{ChannelReceiverState, DeliveryCause},
-        error_holder::ErrorHolder,
-        options::{BasicAckOptions, BasicConsumeOptions, BasicQosOptions},
+        options::BasicConsumeOptions,
         secret_update::SecretUpdate,
         types::{ChannelId, FieldTable, ShortString},
     };
@@ -463,33 +697,10 @@ mod tests {
         frame::AMQPContentHeader,
         protocol::{AMQPClass, basic},
     };
-    use std::task::Poll;
 
     fn create_connection() -> (Connection, Channels, InternalRPCHandle) {
         let (conn, channels, internal_rpc, _) = create_connection_with_frames();
         (conn, channels, internal_rpc)
-    }
-
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn uri_connection_timeout_bounds_async_transport() {
-        let runtime = Runtime::tokio_current();
-        let pending = std::future::pending::<Result<()>>();
-        let error = with_connection_timeout(
-            Some(std::time::Duration::from_millis(10)),
-            &runtime,
-            pending,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(error.kind(), ErrorKind::IOError(error)
-            if error.kind() == std::io::ErrorKind::TimedOut));
-
-        assert!(
-            with_connection_timeout(None, &runtime, async { Ok(()) })
-                .await
-                .is_ok()
-        );
     }
 
     fn create_connection_with_frames() -> (Connection, Channels, InternalRPCHandle, Frames) {
@@ -511,8 +722,10 @@ mod tests {
             secret_update,
             frames.clone(),
             socket_state.handle(),
+            status.clone(),
         );
-        let events = Events::new(status.clone());
+        let events = Events::new();
+        events.bind(internal_rpc.handle());
         let channels = Channels::new(
             configuration.clone(),
             status.clone(),
@@ -526,23 +739,6 @@ mod tests {
         (conn, channels, internal_rpc.handle(), frames)
     }
 
-    /// The IO loop behind `create_connection`'s handle is already gone, as it is for an ack that
-    /// passed the `poisoned()` check just before its connection closed: the ack's command is
-    /// never run, and its promise must still complete.
-    #[tokio::test]
-    async fn an_ack_whose_command_never_runs_completes() {
-        let (_conn, _channels, internal_rpc) = create_connection();
-        let acker = Acker::new(1, 1, Some(internal_rpc), ErrorHolder::default());
-        let ack = acker.ack(BasicAckOptions::default());
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), ack)
-            .await
-            .expect("the ack never completed");
-        assert!(matches!(
-            result.unwrap_err().kind(),
-            ErrorKind::InvalidChannel(1)
-        ));
-    }
-
     #[test]
     fn clear_connection_steps_rejects_all_handshake_stages() {
         let frames = Frames::default();
@@ -550,7 +746,7 @@ mod tests {
         let mut promises = Vec::new();
         for stage in 0..3 {
             let (conn, _, _) = create_connection();
-            let (promise, resolver) = Promise::new("handshake cleanup");
+            let (promise, resolver) = HandshakeResolver::new();
             let auth_provider = conn.configuration.auth_provider.clone();
             let step = match stage {
                 0 => ConnectionStep::ProtocolHeader(resolver.clone(), conn),
@@ -575,7 +771,7 @@ mod tests {
             AMQPFrame::Heartbeat,
             Box::new(other_resolver.clone()),
             Some(ExpectedReply(
-                Reply::BasicCancelOk(other_resolver.clone()),
+                Reply::BasicCancelOk(other_resolver.clone(), "cancel".into(), None),
                 Box::new(other_resolver),
             )),
             None,
@@ -597,79 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn unsendable_methods_fail_only_their_caller() {
-        use crate::options::{BasicCancelOptions, QueueDeclareOptions};
-        use std::{
-            future::Future,
-            task::{Context, Poll},
-        };
-
-        fn refused<T>(future: impl Future<Output = Result<T>>) -> bool {
-            let mut cx = Context::from_waker(std::task::Waker::noop());
-            matches!(
-                std::pin::pin!(future).poll(&mut cx),
-                Poll::Ready(Err(error)) if matches!(error.kind(), ErrorKind::SerialisationError(_))
-            )
-        }
-
-        let (conn, channels, _, frames) = create_connection_with_frames();
-        conn.configuration.negotiated_config.set_channel_max(2047);
-        let channel = channels.create(conn.closer.clone()).unwrap();
-        channel.set_state(ChannelState::Connected);
-        channel.status().set_confirm();
-        for nowait in [false, true] {
-            assert!(refused(channel.queue_declare(
-                "a\0b".into(),
-                QueueDeclareOptions {
-                    nowait,
-                    ..QueueDeclareOptions::default()
-                },
-                FieldTable::default(),
-            )));
-        }
-        assert!(refused(
-            channel.basic_cancel("a\0b".into(), BasicCancelOptions::default())
-        ));
-        // The close is refused before the channel starts closing
-        assert!(refused(channel.close(200, "a\0b".into())));
-        assert!(refused(channel.basic_publish(
-            "a\0b".into(),
-            "queue".into(),
-            Default::default(),
-            b"payload",
-            BasicProperties::default(),
-        )));
-        assert!(refused(channel.basic_publish(
-            "".into(),
-            "queue".into(),
-            Default::default(),
-            b"payload",
-            BasicProperties::default().with_content_type("a\0b".into()),
-        )));
-        // Nothing was queued, and the refused publishes took no confirm
-        assert!(!frames.has_pending());
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(matches!(
-            std::pin::pin!(channel.wait_for_confirms()).poll(&mut cx),
-            Poll::Ready(Ok(_))
-        ));
-        assert!(channel.status().connected());
-    }
-
-    #[test]
-    fn unsendable_close_text_leaves_the_connection_open() {
-        use std::{future::Future, task::Context};
-
-        let (conn, _, _) = create_connection();
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(matches!(
-            std::pin::pin!(conn.close(200, "bye\0now".into())).poll(&mut cx),
-            Poll::Ready(Err(error)) if matches!(error.kind(), ErrorKind::SerialisationError(_))
-        ));
-        assert!(conn.status().connected());
-    }
-
-    #[test]
     fn retry_connection_header_preserves_waiter_and_replaces_queued_header() {
         use std::{future::Future, task::Context};
 
@@ -683,16 +806,16 @@ mod tests {
         assert!(frames.retry_connection_header());
         assert!(frames.retry_connection_header());
         assert!(matches!(
-            *frames.pop().unwrap(),
+            *frames.pop(true).unwrap(),
             AMQPFrame::ProtocolHeader(_)
         ));
-        assert!(frames.pop().is_none());
+        assert!(frames.pop(true).is_none());
         assert!(connecting.as_mut().poll(&mut cx).is_pending());
 
         frames.clear_connection_steps(&ErrorKind::MissingHeartbeatError.into());
         assert!(matches!(
             connecting.as_mut().poll(&mut cx),
-            Poll::Ready(Err(_))
+            std::task::Poll::Ready(Err(_))
         ));
         assert!(!frames.retry_connection_header());
     }
@@ -721,7 +844,7 @@ mod tests {
         assert!(connecting.as_mut().poll(&mut cx).is_pending());
         // The header has left the outbound queue: only the expected reply can
         // reject the handshake now, not drop_frames_for_channel during recovery.
-        drop(frames.pop().unwrap());
+        drop(frames.pop(true).unwrap());
 
         let error: Error = ErrorKind::MissingHeartbeatError.into();
         channels.init_connection_recovery(error.clone());
@@ -729,7 +852,7 @@ mod tests {
         assert!(wake.0.load(Ordering::SeqCst));
         assert!(status.reconnecting());
         match connecting.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(actual)) => {
+            std::task::Poll::Ready(Err(actual)) => {
                 assert!(matches!(actual.kind(), ErrorKind::MissingHeartbeatError));
             }
             other => panic!("expected the handshake to fail, got {other:?}"),
@@ -747,58 +870,12 @@ mod tests {
             .negotiated_config
             .set_channel_max(ChannelId::MAX);
         for _ in 1..=ChannelId::MAX {
-            channels.create(conn.closer.clone()).unwrap();
+            channels.create(conn.closer.clone(), None).unwrap();
         }
 
         assert_eq!(
-            channels.create(conn.closer.clone()),
+            channels.create(conn.closer.clone(), None,),
             Err(ErrorKind::ChannelsLimitReached.into())
-        );
-    }
-
-    #[test]
-    fn basic_qos_is_recorded_for_recovery() {
-        use std::{
-            future::Future,
-            task::{Context, Poll},
-        };
-
-        let _ = tracing_subscriber::fmt::try_init();
-
-        let (conn, channels, _) = create_connection();
-        conn.configuration.negotiated_config.set_channel_max(2047);
-        let channel = channels.create(conn.closer.clone()).unwrap();
-        channel.set_state(ChannelState::Connected);
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-
-        // Both the per-consumer and the channel-wide settings get tracked.
-        for (prefetch_count, global) in [(12, false), (42, true)] {
-            let mut qos = Box::pin(channel.basic_qos(prefetch_count, BasicQosOptions { global }));
-            assert!(qos.as_mut().poll(&mut cx).is_pending());
-            let qos_ok = AMQPFrame::Method(
-                channel.id(),
-                AMQPClass::Basic(basic::AMQPMethod::QosOk(basic::QosOk {})),
-            );
-            channels.handle_frame(qos_ok).unwrap();
-            assert!(matches!(qos.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
-        }
-
-        assert_eq!(
-            channel.status().qos(),
-            ChannelQos {
-                prefetch_count: Some(12),
-                global_prefetch_count: Some(42),
-            }
-        );
-
-        // They must outlive the failure so that start_recovery can replay them.
-        channel.init_recovery(ErrorKind::MissingHeartbeatError.into());
-        assert_eq!(
-            channel.status().qos(),
-            ChannelQos {
-                prefetch_count: Some(12),
-                global_prefetch_count: Some(42),
-            }
         );
     }
 
@@ -811,7 +888,7 @@ mod tests {
         // Bootstrap connection state to a consuming state
         let (conn, channels, internal_rpc) = create_connection();
         conn.configuration.negotiated_config.set_channel_max(2047);
-        let channel = channels.create(conn.closer.clone()).unwrap();
+        let channel = channels.create(conn.closer.clone(), None).unwrap();
         channel.set_state(ChannelState::Connected);
         let queue_name = ShortString::from("consumed");
         let consumer_tag = ShortString::from("consumer-tag");
@@ -824,7 +901,7 @@ mod tests {
             FieldTable::default(),
         );
         if let Some(c) = channels.get(channel.id()) {
-            c.register_consumer(consumer_tag.clone(), consumer);
+            c.register_consumer(consumer_tag.clone(), consumer.clone());
             c.register_queue(queue_name.clone(), Default::default(), Default::default());
         }
         // Now test the state machine behaviour
@@ -842,7 +919,7 @@ mod tests {
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::WillReceiveContent(
                 class_id,
-                DeliveryCause::Consume(consumer_tag.clone()),
+                DeliveryCause::Consume(Some(consumer.clone())),
             );
             assert_eq!(channel_state, expected_state);
         }
@@ -857,8 +934,10 @@ mod tests {
             );
             channels.handle_frame(header_frame).unwrap();
             let channel_state = channel.status().receiver_state();
-            let expected_state =
-                ChannelReceiverState::ReceivingContent(DeliveryCause::Consume(consumer_tag), 2);
+            let expected_state = ChannelReceiverState::ReceivingContent(
+                DeliveryCause::Consume(Some(consumer.clone())),
+                2,
+            );
             assert_eq!(channel_state, expected_state);
         }
         {
@@ -877,7 +956,7 @@ mod tests {
         // Bootstrap connection state to a consuming state
         let (conn, channels, internal_rpc) = create_connection();
         conn.configuration.negotiated_config.set_channel_max(2047);
-        let channel = channels.create(conn.closer.clone()).unwrap();
+        let channel = channels.create(conn.closer.clone(), None).unwrap();
         channel.set_state(ChannelState::Connected);
         let queue_name = ShortString::from("consumed");
         let consumer_tag = ShortString::from("consumer-tag");
@@ -890,7 +969,7 @@ mod tests {
             FieldTable::default(),
         );
         if let Some(c) = channels.get(channel.id()) {
-            c.register_consumer(consumer_tag.clone(), consumer);
+            c.register_consumer(consumer_tag.clone(), consumer.clone());
             c.register_queue(queue_name.clone(), Default::default(), Default::default());
         }
         // Now test the state machine behaviour
@@ -908,7 +987,7 @@ mod tests {
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::WillReceiveContent(
                 class_id,
-                DeliveryCause::Consume(consumer_tag),
+                DeliveryCause::Consume(Some(consumer.clone())),
             );
             assert_eq!(channel_state, expected_state);
         }
@@ -925,4 +1004,76 @@ mod tests {
             assert!(channel.status().connected());
         }
     }
+    #[test]
+    fn a_close_for_the_brokers_violation_is_this_clients_and_a_brokers_close_its_own() {
+        use amq_protocol::protocol::channel;
+        let (conn, channels, _) = create_connection();
+        conn.closer.noop();
+        conn.configuration.negotiated_config.set_channel_max(4);
+        let violated = channels.create(conn.closer.clone(), None).unwrap();
+        violated.set_state(ChannelState::Connected);
+        let _pending = violated.register_publisher_confirm();
+        // The broker acknowledges a delivery tag nothing was published with.
+        let ack = AMQPClass::Basic(basic::AMQPMethod::Ack(basic::Ack {
+            delivery_tag: 7,
+            multiple: false,
+        }));
+        let error = channels
+            .handle_frame(AMQPFrame::Method(violated.id(), ack))
+            .unwrap_err();
+        assert!(
+            matches!(error.kind(), ErrorKind::ProtocolViolation(_)),
+            "{error}"
+        );
+        assert!(!error.is_amqp_error());
+
+        // Peer Close is a separate connection: the rejected frame above already
+        // owns its connection's end, including all later peer frames.
+        let (conn, channels, _) = create_connection();
+        conn.closer.noop();
+        conn.configuration.negotiated_config.set_channel_max(4);
+        let closed = channels.create(conn.closer.clone(), None).unwrap();
+        closed.set_state(ChannelState::Connected);
+        let pending = closed.register_publisher_confirm();
+        let close = AMQPClass::Channel(channel::AMQPMethod::Close(channel::Close {
+            reply_code: 406,
+            reply_text: "PRECONDITION_FAILED".into(),
+            class_id: 60,
+            method_id: 40,
+        }));
+        channels
+            .handle_frame(AMQPFrame::Method(closed.id(), close))
+            .unwrap();
+        let error = futures_lite::future::block_on(pending).unwrap_err();
+        assert!(
+            matches!(error.kind(), ErrorKind::ProtocolError(_)),
+            "{error}"
+        );
+        assert!(error.is_amqp_soft_error());
+    }
+
+    #[test]
+    fn stale_generation_cannot_enqueue_an_acknowledgement() {
+        let (connection, channels, _, frames) = create_connection_with_frames();
+        connection.closer.noop();
+        connection
+            .configuration
+            .negotiated_config
+            .set_channel_max(4);
+        let channel = channels.create(connection.closer.clone(), None).unwrap();
+        channel.set_state(ChannelState::Connected);
+        let result = futures_lite::future::block_on(
+            channel
+                .at_generation(1)
+                .basic_ack(1, crate::options::BasicAckOptions::default()),
+        );
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            ErrorKind::StaleGeneration
+        ));
+        assert!(!frames.has_pending());
+    }
 }
+
+#[cfg(all(test, feature = "tokio"))]
+mod remote_close_tests;

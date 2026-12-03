@@ -1,6 +1,7 @@
+use crate::error::ReceivedClose;
 use crate::{
     BasicProperties, ChannelState, ChannelStatus, Connection, ConnectionState, ConnectionStatus,
-    Error, ErrorKind, ExchangeKind, Promise, PromiseResolver, Result,
+    Error, ErrorKind, ExchangeKind, Promise, PromiseResolver, RemoteClose, Result,
     acknowledgement::Acknowledgements,
     auth::AuthProvider,
     basic_get_delivery::BasicGetDelivery,
@@ -8,7 +9,7 @@ use crate::{
     channel_receiver_state::DeliveryCause,
     configuration::{NegotiatedConfig, RecoveryConfig},
     connection_closer::ConnectionCloser,
-    connection_step::ConnectionStep,
+    connection_step::{ConnectionStep, HandshakeResolver},
     consumer::Consumer,
     consumers::Consumers,
     events::EventsSender,
@@ -17,7 +18,7 @@ use crate::{
     message::{BasicGetMessage, BasicReturnMessage, Delivery},
     promise::Cancelable,
     protocol::{self, AMQPClass, AMQPError, AMQPHardError},
-    publisher_confirm::PublisherConfirm,
+    publisher_confirm::{Confirmation, PublisherConfirm},
     queue::Queue,
     registry::Registry,
     returned_messages::ReturnedMessages,
@@ -25,74 +26,9 @@ use crate::{
     topology::ChannelDefinition,
     types::*,
 };
-use amq_protocol::{
-    frame::{AMQPContentHeader, AMQPFrame, GenError, gen_frame},
-    types::{
-        generation::{gen_field_table, gen_long_string, gen_short_string},
-        is_sendable_short_string,
-    },
-};
-use std::{
-    convert::TryFrom,
-    fmt,
-    sync::{Arc, Mutex},
-};
+use amq_protocol::frame::{AMQPContentHeader, AMQPFrame};
+use std::{convert::TryFrom, fmt, sync::Arc};
 use tracing::{error, info, trace};
-
-/// An argument of a generated method, checked before anything is queued: the IO
-/// loop treats a value it cannot serialize, such as a short string holding NUL,
-/// as fatal to the connection, so only the call holding it fails instead.
-///
-/// A method can only fail to serialize through one of its short strings, long
-/// strings or field tables; the other argument types always serialize.
-pub(crate) trait Sendable {
-    fn check_sendable(&self) -> Result<()>;
-}
-
-fn serialization_result<T>(result: std::result::Result<T, GenError>) -> Result<()> {
-    result.map(|_| ()).map_err(Error::serialisation)
-}
-
-impl Sendable for ShortString {
-    fn check_sendable(&self) -> Result<()> {
-        if is_sendable_short_string(self.as_str()) {
-            return Ok(());
-        }
-        serialization_result(gen_short_string(self.as_str())(Vec::new().into()))
-    }
-}
-
-impl Sendable for LongString {
-    fn check_sendable(&self) -> Result<()> {
-        if LongUInt::try_from(self.len()).is_ok() {
-            return Ok(());
-        }
-        serialization_result(gen_long_string(self.as_bytes())(Vec::new().into()))
-    }
-}
-
-impl Sendable for FieldTable {
-    fn check_sendable(&self) -> Result<()> {
-        if self.inner().is_empty() {
-            return Ok(());
-        }
-        serialization_result(gen_field_table(self)(Vec::new().into()))
-    }
-}
-
-macro_rules! always_sendable {
-    ($($ty:ty),*) => {
-        $(
-            impl Sendable for $ty {
-                fn check_sendable(&self) -> Result<()> {
-                    Ok(())
-                }
-            }
-        )*
-    };
-}
-
-always_sendable!(Boolean, ShortShortUInt, ShortUInt, LongUInt, LongLongUInt);
 
 /// Main entry point for most AMQP operations.
 ///
@@ -120,13 +56,17 @@ always_sendable!(Boolean, ShortShortUInt, ShortUInt, LongUInt, LongLongUInt);
 /// tasks — or from different OS threads — concurrently.
 #[derive(Clone)]
 pub struct Channel {
+    #[cfg(test)]
+    close_dispatch: Arc<std::sync::Mutex<Vec<(Identifier, Identifier)>>>,
+    connection_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
+    remote_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
     id: ChannelId,
+    expected_generation: Option<u64>,
     configuration: NegotiatedConfig,
     status: ChannelStatus,
     connection_status: ConnectionStatus,
     local_registry: Registry,
     acknowledgements: Acknowledgements,
-    publish_lock: Arc<Mutex<()>>,
     consumers: Consumers,
     basic_get_delivery: BasicGetDelivery,
     returned_messages: ReturnedMessages,
@@ -173,9 +113,12 @@ impl Channel {
         connection_closer: Option<Arc<ConnectionCloser>>,
         recovery_config: RecoveryConfig,
         events_sender: EventsSender,
+        connection_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
+        remote_close_observer: Option<Arc<dyn crate::RemoteCloseObserver>>,
     ) -> Channel {
         let returned_messages = ReturnedMessages::default();
-        let status = ChannelStatus::new(channel_id, internal_rpc.clone());
+        let status =
+            ChannelStatus::new(channel_id, internal_rpc.clone(), connection_status.clone());
         let channel_closer = if channel_id == 0 {
             None
         } else {
@@ -186,13 +129,17 @@ impl Channel {
             )))
         };
         Self {
+            #[cfg(test)]
+            close_dispatch: Arc::default(),
+            connection_close_observer,
+            remote_close_observer,
             id: channel_id,
+            expected_generation: None,
+            local_registry: Registry::new(configuration.collect_topology),
             configuration,
             status,
             connection_status,
-            local_registry: Registry::default(),
             acknowledgements: Acknowledgements::new(channel_id, returned_messages.clone()),
-            publish_lock: Arc::new(Mutex::new(())),
             consumers: Consumers::default(),
             basic_get_delivery: BasicGetDelivery::default(),
             returned_messages,
@@ -204,6 +151,15 @@ impl Channel {
             _connection_closer: connection_closer,
             recovery_config,
         }
+    }
+
+    /// Bind public operations to one delivery-tag generation. Enqueueing and
+    /// recovery invalidation are synchronized so stale operations cannot cross reconnect.
+    #[must_use]
+    pub fn at_generation(&self, generation: u64) -> Self {
+        let mut c = self.clone();
+        c.expected_generation = Some(generation);
+        c
     }
 
     /// Return a snapshot of the current channel state.
@@ -229,12 +185,16 @@ impl Channel {
     }
 
     pub(crate) fn set_closing(&self, error: Option<Error>) {
-        if let Some(error) = error.as_ref() {
-            self.status.poison_ackers(error.clone());
-        }
         self.set_state(ChannelState::Closing);
+        self.basic_get_delivery
+            .cancel(error.clone().unwrap_or_else(|| {
+                Error::from(ErrorKind::InvalidChannelState(
+                    ChannelState::Closing,
+                    "channel closing",
+                ))
+                .with_remote_close(self.status.remote_close())
+            }));
         if let Some(error) = error {
-            self.basic_get_delivery.cancel(error.clone());
             self.error_publisher_confirms(error.clone());
             self.error_consumers(error); // ignore the returned error here, only happens with default executor if we cannot spawn a thread
         } else {
@@ -243,7 +203,7 @@ impl Channel {
     }
 
     pub(crate) fn set_closed(&self, error: Error) {
-        self.status.poison_ackers(error.clone());
+        let error = error.with_remote_close(self.status.remote_close());
         self.set_state(ChannelState::Closed);
         self.basic_get_delivery.cancel(error.clone());
         self.error_publisher_confirms(error.clone());
@@ -253,7 +213,7 @@ impl Channel {
 
     // Only called in case of a protocol failure
     pub(crate) fn set_connection_error(&self, error: Error) {
-        self.status.poison_ackers(error.clone());
+        let error = error.with_remote_close(self.status.remote_close());
         self.set_state(ChannelState::Error);
         self.basic_get_delivery.cancel(error.clone());
         self.error_publisher_confirms(error.clone());
@@ -295,26 +255,33 @@ impl Channel {
         self.waker.wake()
     }
 
-    fn assert_channel0(&self, class_id: Identifier, method_id: Identifier) -> Result<()> {
+    fn validate_channel0(&self) -> Result<()> {
         if self.id == 0 {
             Ok(())
         } else {
-            error!(
-                channel=%self.id,
-                "Got a connection frame on, closing connection"
-            );
-            let error = AMQPError::new(
+            Err(ErrorKind::ProtocolViolation(AMQPError::new(
                 AMQPHardError::COMMANDINVALID.into(),
                 format!("connection frame received on channel {}", self.id).into(),
-            );
-            self.internal_rpc.close_connection(
-                error.get_id(),
-                error.get_message().clone(),
-                class_id,
-                method_id,
-            );
-            Err(ErrorKind::ProtocolError(error).into())
+            ))
+            .into())
         }
+    }
+    fn reject_connection_frame(&self, error: &Error, class_id: Identifier, method_id: Identifier) {
+        error!(channel=%self.id, "Got a connection frame on, closing connection");
+        #[cfg(test)]
+        self.close_dispatch
+            .lock()
+            .unwrap()
+            .push((class_id, method_id));
+        let _ = self.reject_frame_error(0, error.clone(), class_id, method_id);
+    }
+
+    fn assert_channel0(&self, class_id: Identifier, method_id: Identifier) -> Result<()> {
+        let result = self.validate_channel0();
+        if let Err(error) = &result {
+            self.reject_connection_frame(error, class_id, method_id);
+        }
+        result
     }
 
     /// Perform a graceful AMQP channel close.
@@ -323,6 +290,15 @@ impl Channel {
     /// `reply_code = 200` and `reply_text = "OK"` for a normal shutdown.
     pub async fn close(&self, reply_code: ReplyCode, reply_text: ShortString) -> Result<()> {
         self.do_channel_close(reply_code, reply_text, 0, 0).await
+    }
+
+    /// Admit a channel close and expose its native completion receiver.
+    pub fn close_completion(
+        &self,
+        reply_code: ReplyCode,
+        reply_text: ShortString,
+    ) -> Result<crate::Completion<()>> {
+        self.do_channel_close_completion(reply_code, reply_text, 0, 0)
     }
 
     /// Start a message consumer on `queue`.
@@ -345,6 +321,22 @@ impl Channel {
         Ok(consumer.external(self.id))
     }
 
+    /// Admit a consumer and expose its native completion receiver.
+    pub fn basic_consume_completion(
+        &self,
+        queue: ShortString,
+        consumer_tag: ShortString,
+        options: BasicConsumeOptions,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<Consumer>> {
+        let id = self.id;
+        Promise::map_dispatch(
+            "basic.consume.external",
+            || self.do_basic_consume_completion(queue, consumer_tag, options, arguments, None),
+            move |consumer| consumer.external(id),
+        )
+    }
+
     /// Synchronously fetch a single message from `queue`.
     ///
     /// Returns `None` if the queue is empty, or `Some(`[`BasicGetMessage`]`)`.
@@ -359,6 +351,16 @@ impl Channel {
         options: BasicGetOptions,
     ) -> Result<Option<BasicGetMessage>> {
         self.do_basic_get(queue, options, None).await
+    }
+
+    /// Admit a get and expose its native completion receiver, including the
+    /// complete body and its receive reservation, or the empty/error result.
+    pub fn basic_get_completion(
+        &self,
+        queue: ShortString,
+        options: BasicGetOptions,
+    ) -> Result<crate::Completion<Option<BasicGetMessage>>> {
+        self.do_basic_get_completion(queue, options, None)
     }
 
     /// Declare an exchange, creating it if it does not already exist.
@@ -385,6 +387,23 @@ impl Channel {
         .await
     }
 
+    /// Admit an exchange declaration and expose its native completion receiver.
+    pub fn exchange_declare_completion(
+        &self,
+        exchange: ShortString,
+        kind: ExchangeKind,
+        options: ExchangeDeclareOptions,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<()>> {
+        self.do_exchange_declare_completion(
+            exchange,
+            kind.kind().into(),
+            options,
+            arguments,
+            kind.clone(),
+        )
+    }
+
     /// Wait for all outstanding publisher confirms and return any returned messages.
     ///
     /// Blocks until every [`PublisherConfirm`] produced by prior
@@ -392,23 +411,24 @@ impl Channel {
     /// broker. Returns the list of messages that were returned (unroutable
     /// mandatory or immediate messages).
     ///
-    /// Fails if the channel fails while waiting. It also fails, once, when the
-    /// channel failed or was recovered while publishes made since the previous
-    /// call were still waiting for their confirmation: those publishes may not
-    /// have reached the broker.
-    ///
     /// Requires publisher confirms to be enabled via [`confirm_select`].
     ///
     /// [`basic_publish`]: Self::basic_publish
     /// [`confirm_select`]: Self::confirm_select
     pub async fn wait_for_confirms(&self) -> Result<Vec<BasicReturnMessage>> {
+        self.wait_for_confirms_completion().await
+    }
+
+    /// Admit the legacy confirm drain and expose its native completion receiver.
+    pub fn wait_for_confirms_completion(&self) -> crate::Completion<Vec<BasicReturnMessage>> {
         if let Some(last_pending) = self.acknowledgements.wait_for_pending() {
             trace!("Waiting for pending confirms");
-            last_pending.await?;
+            let returned_messages = self.returned_messages.clone();
+            last_pending.map("wait_for_confirms", move |()| returned_messages.drain())
         } else {
             trace!("No confirms to wait for");
+            Promise::new_with_data("wait_for_confirms", Ok(self.returned_messages.drain()))
         }
-        Ok(self.returned_messages.drain())
     }
 
     #[cfg(test)]
@@ -423,7 +443,56 @@ impl Channel {
 
     #[cfg(test)]
     pub(crate) fn register_consumer(&self, tag: ShortString, consumer: Consumer) {
-        self.consumers.register(tag, consumer);
+        self.consumers.register(tag, consumer, None);
+    }
+
+    /// Refuses a method whose whole frame would exceed the connection's
+    /// frame ceiling, before anything is queued or registered for it.
+    pub(crate) fn admit_frames(&self, method: &AMQPClass) -> Result<()> {
+        let maximum = self.configuration.frame_ceiling();
+        let observed = crate::frame_size::method_frame_bytes(method);
+        if observed > maximum {
+            return Err(crate::OutboundLimit::FrameBytes.exceeded(maximum, observed));
+        }
+        Ok(())
+    }
+
+    /// Refuses a publication whose method or content-header frame would
+    /// exceed the connection's frame ceiling. The publication entries run the
+    /// same check before registering a confirmation; a caller that books the
+    /// publication itself runs it first. Body frames are split below the
+    /// ceiling and never refused.
+    pub fn admit_publish(
+        &self,
+        exchange: &ShortString,
+        routing_key: &ShortString,
+        options: BasicPublishOptions,
+        properties: &BasicProperties,
+    ) -> Result<()> {
+        let BasicPublishOptions {
+            mandatory,
+            immediate,
+        } = options;
+        self.admit_frames(&AMQPClass::Basic(protocol::basic::AMQPMethod::Publish(
+            protocol::basic::Publish {
+                exchange: exchange.clone(),
+                routing_key: routing_key.clone(),
+                mandatory,
+                immediate,
+            },
+        )))?;
+        let maximum = self.configuration.frame_ceiling();
+        let observed = crate::frame_size::header_frame_bytes(properties);
+        if observed > maximum {
+            return Err(crate::OutboundLimit::FrameBytes.exceeded(maximum, observed));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_publisher_confirm(&self) -> PublisherConfirm {
+        self.status.set_confirm();
+        self.acknowledgements.register_pending()
     }
 
     pub(crate) fn finalize_connection(&self) {
@@ -444,6 +513,7 @@ impl Channel {
 
     pub(crate) fn update_recovery(&self) -> Option<ChannelDefinition> {
         self.status.update_recovery_context(|ctx| {
+            self.basic_get_delivery.cancel(ctx.cause());
             // Cleanup any pending expecting reply
             ctx.set_expected_replies(self.frames.take_expected_replies(self.id));
             // Also reset the acknowledgements state for this channel
@@ -462,24 +532,12 @@ impl Channel {
         // First, reopen the channel
         self.channel_open(self.clone()).await?;
 
-        // Reenable confirm_select if needed
+        // Then, reenable confirm_select if needed
         if self.status.confirm() {
             self.confirm_select(ConfirmSelectOptions::default()).await?;
         }
 
-        // Reapply the QoS settings if any, before any consumer gets
-        // recreated, so that the broker doesn't flood us with deliveries
-        let qos = self.status.qos();
-        if let Some(prefetch_count) = qos.prefetch_count {
-            self.basic_qos(prefetch_count, BasicQosOptions { global: false })
-                .await?;
-        }
-        if let Some(prefetch_count) = qos.global_prefetch_count {
-            self.basic_qos(prefetch_count, BasicQosOptions { global: true })
-                .await?;
-        }
-
-        // Redeclare all exchanges
+        // Third, redeclare all exchanges
         for ex in &topology.exchanges {
             if ex.is_declared {
                 self.exchange_declare(
@@ -492,7 +550,7 @@ impl Channel {
             }
         }
 
-        // Redeclare all exchange bindings
+        // Fourth, redeclare all exchange bindings
         for ex in &topology.exchanges {
             for binding in &ex.bindings {
                 self.exchange_bind(
@@ -506,7 +564,7 @@ impl Channel {
             }
         }
 
-        // Redeclare all queues
+        // Fifth, redeclare all queues
         for queue in &topology.queues {
             if queue.is_declared {
                 self.queue_declare(
@@ -518,7 +576,7 @@ impl Channel {
             }
         }
 
-        // Redeclare all queues bindings
+        // Sixth, redeclare all queues bindings
         for queue in &topology.queues {
             for binding in &queue.bindings {
                 self.queue_bind(
@@ -532,7 +590,7 @@ impl Channel {
             }
         }
 
-        // Redeclare all consumers
+        // Finally, redeclare all consumers
         for consumer in topology.consumers.iter().cloned() {
             consumer.reset();
             self.do_basic_consume(
@@ -570,43 +628,61 @@ impl Channel {
         expected_reply: Option<ExpectedReply>,
         resolver: Option<PromiseResolver<()>>,
     ) {
+        let _generation = match self.status.guard_generation(self.expected_generation) {
+            Ok(guard) => guard,
+            Err(e) => {
+                canceler.cancel(e.clone());
+                if let Some(reply) = expected_reply {
+                    reply.1.cancel(e.clone());
+                }
+                if let Some(r) = resolver {
+                    r.reject(e.clone());
+                }
+                self.internal_rpc.set_connection_error(e);
+                return;
+            }
+        };
         trace!(channel=%self.id, "send_frame");
         self.frames
             .push(self.id, frame, canceler, expected_reply, resolver);
         self.wake();
     }
 
-    /// Refuse a method the IO loop could not serialize, such as one with a short
-    /// string holding NUL, before it is queued: only its caller fails then,
-    /// instead of the connection.
-    fn check_serializable(method: &AMQPClass) -> Result<()> {
-        protocol::gen_class(method)(Vec::new().into())
-            .map(|_| ())
-            .map_err(|error| ErrorKind::SerialisationError(Arc::new(error)).into())
-    }
-
-    /// Build the frames of a method with content, refusing them if the IO loop
-    /// could not serialize the method or its header.
-    fn method_frames_with_body(
+    fn send_method_frame_with_body(
         &self,
+        ctx: &'static str,
         method: AMQPClass,
         payload: &[u8],
         properties: BasicProperties,
-    ) -> Result<Vec<AMQPFrame>> {
-        Self::check_serializable(&method)?;
+        publisher_confirms_result: Option<PublisherConfirm>,
+    ) -> Result<Promise<PublisherConfirm>> {
+        let promise =
+            self.send_method_frame_with_body_completion(ctx, method, payload, properties)?;
+        let returned_messages = self.returned_messages.clone();
+        Ok(promise.map(ctx, move |()| {
+            publisher_confirms_result
+                .unwrap_or_else(|| PublisherConfirm::not_requested(returned_messages))
+        }))
+    }
+
+    fn send_method_frame_with_body_completion(
+        &self,
+        ctx: &'static str,
+        method: AMQPClass,
+        payload: &[u8],
+        properties: BasicProperties,
+    ) -> Result<Promise<()>> {
         let class_id = method.get_amqp_class_id();
-        let header = AMQPFrame::Header(
-            self.id,
-            AMQPContentHeader {
-                class_id,
-                body_size: payload.len() as PayloadSize,
-                properties,
-            },
-        );
-        gen_frame(&header)(Vec::new().into())
-            .map_err(|error| Error::from(ErrorKind::SerialisationError(Arc::new(error))))?;
-        let frame_max = self.configuration.frame_max();
-        let mut frames = vec![AMQPFrame::Method(self.id, method), header];
+        let header = AMQPContentHeader {
+            class_id,
+            body_size: payload.len() as PayloadSize,
+            properties,
+        };
+        let frame_max = self.configuration.frame_ceiling();
+        let mut frames = vec![
+            AMQPFrame::Method(self.id, method),
+            AMQPFrame::Header(self.id, header),
+        ];
 
         let chunk_size = (frame_max as usize).saturating_sub(8 /* An empty body frame weighs 8 bytes of overhead that we cannot use for payload */).max(1);
         frames.extend(
@@ -614,28 +690,18 @@ impl Channel {
                 .chunks(chunk_size)
                 .map(|chunk| AMQPFrame::Body(self.id, chunk.into())),
         );
-        Ok(frames)
-    }
 
-    async fn send_method_frames_with_body(
-        &self,
-        ctx: &'static str,
-        frames: Vec<AMQPFrame>,
-    ) -> Result<PublisherConfirm> {
         trace!(channel=%self.id, "send_frames");
         let (promise, resolver) = Promise::new(ctx);
-        // The delivery tag must be assigned in the same order as the publish
-        // frames enter the queue, including when channel clones publish at once.
-        let publisher_confirms_result = {
-            let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let result = self.before_basic_publish();
+        {
+            let _generation = self
+                .status
+                .guard_generation(self.expected_generation)
+                .inspect_err(|e| self.internal_rpc.set_connection_error(e.clone()))?;
             self.frames.push_frames(self.id, frames, resolver);
-            result
-        };
+        }
         self.wake();
-        promise.await?;
-        Ok(publisher_confirms_result
-            .unwrap_or_else(|| PublisherConfirm::not_requested(self.returned_messages.clone())))
+        Ok(promise)
     }
 
     pub(crate) fn report_protocol_violation(
@@ -645,15 +711,81 @@ impl Channel {
         method_id: Identifier,
     ) -> Result<()> {
         error!(%error);
-        self.internal_rpc.close_connection(
-            error.get_id(),
-            error.get_message().clone(),
+        self.reject_frame(0, error, class_id, method_id)
+    }
+
+    fn reject_frame(
+        &self,
+        close_channel: ChannelId,
+        error: AMQPError,
+        class_id: Identifier,
+        method_id: Identifier,
+    ) -> Result<()> {
+        self.reject_frame_error(
+            close_channel,
+            Error::from(ErrorKind::ProtocolViolation(error)),
             class_id,
             method_id,
+        )
+    }
+
+    fn reject_frame_error(
+        &self,
+        close_channel: ChannelId,
+        error: Error,
+        class_id: Identifier,
+        method_id: Identifier,
+    ) -> Result<()> {
+        if !self.connection_status.admit_rejection(error.clone()) {
+            // A selected end, a rejection included, answers in its place.
+            return Err(self.connection_status.error().unwrap_or(error));
+        }
+        let handshake = self.connection_status.defer_handshake_close(error.clone());
+        self.internal_rpc.reject_frame(
+            close_channel,
+            error.clone(),
+            class_id,
+            method_id,
+            handshake,
         );
-        let error = Error::from(ErrorKind::ProtocolError(error));
-        self.internal_rpc.set_connection_error(error.clone());
         Err(error)
+    }
+
+    // Called only by the rejection-to-shutdown handoff. This is a write
+    // completion, not a CloseOk RPC: the rejected frame already ends the
+    // connection, but its requested local close must reach the transport first.
+    pub(crate) fn protocol_violation_close(
+        &self,
+        error: &Error,
+        class_id: Identifier,
+        method_id: Identifier,
+    ) -> Promise<()> {
+        let ErrorKind::ProtocolViolation(error) = error.kind() else {
+            unreachable!("only a rejected frame requests a protocol-violation close");
+        };
+        self.connection_status.unblock();
+        let (written, resolver) = Promise::new("protocol-violation close write");
+        let method = if self.id == 0 {
+            AMQPClass::Connection(protocol::connection::AMQPMethod::Close(
+                protocol::connection::Close {
+                    reply_code: error.get_id(),
+                    reply_text: error.get_message().clone(),
+                    class_id,
+                    method_id,
+                },
+            ))
+        } else {
+            AMQPClass::Channel(protocol::channel::AMQPMethod::Close(
+                protocol::channel::Close {
+                    reply_code: error.get_id(),
+                    reply_text: error.get_message().clone(),
+                    class_id,
+                    method_id,
+                },
+            ))
+        };
+        self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
+        written
     }
 
     fn handle_invalid_contents(
@@ -667,6 +799,10 @@ impl Channel {
         self.report_protocol_violation(error, class_id, method_id)
     }
 
+    pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {
+        self.status.retains_content(class_id)
+    }
+
     pub(crate) fn handle_content_header_frame(
         &self,
         class_id: Identifier,
@@ -677,22 +813,37 @@ impl Channel {
             self.id,
             class_id,
             size,
-            |delivery_cause, confirm_mode| match delivery_cause {
-                DeliveryCause::Consume(consumer_tag) => {
-                    self.consumers
-                        .handle_content_header_frame(consumer_tag, size, properties);
+            |delivery_cause, confirm_mode| {
+                let reservation = match &self.configuration.budget {
+                    Some(budget) if delivery_cause.retains_content() => Some(budget.reserve(size)?),
+                    Some(budget) => {
+                        budget.validate_message_size(size)?;
+                        None
+                    }
+                    None => None,
+                };
+                match delivery_cause {
+                    DeliveryCause::Consume(Some(consumer)) => {
+                        consumer.handle_content_header_frame(size, properties, reservation);
+                    }
+                    DeliveryCause::Consume(None) => {}
+                    DeliveryCause::Get => {
+                        self.basic_get_delivery.handle_content_header_frame(
+                            size,
+                            properties,
+                            reservation,
+                        );
+                    }
+                    DeliveryCause::Return => {
+                        self.returned_messages.handle_content_header_frame(
+                            size,
+                            properties,
+                            reservation,
+                            confirm_mode,
+                        );
+                    }
                 }
-                DeliveryCause::Get => {
-                    self.basic_get_delivery
-                        .handle_content_header_frame(size, properties);
-                }
-                DeliveryCause::Return => {
-                    self.returned_messages.handle_content_header_frame(
-                        size,
-                        properties,
-                        confirm_mode,
-                    );
-                }
+                Ok(())
             },
             |msg| {
                 let error = AMQPError::new(AMQPHardError::FRAMEERROR.into(), msg.into());
@@ -707,10 +858,10 @@ impl Channel {
             self.id,
             payload.len() as PayloadSize,
             |delivery_cause, remaining_size, confirm_mode| match delivery_cause {
-                DeliveryCause::Consume(consumer_tag) => {
-                    self.consumers
-                        .handle_body_frame(consumer_tag, remaining_size, payload);
+                DeliveryCause::Consume(Some(consumer)) => {
+                    consumer.handle_body_frame(remaining_size, payload);
                 }
+                DeliveryCause::Consume(None) => {}
                 DeliveryCause::Get => {
                     self.basic_get_delivery
                         .handle_body_frame(remaining_size, payload);
@@ -740,8 +891,76 @@ impl Channel {
         }
     }
 
-    fn before_basic_cancel(&self, consumer_tag: &str) {
-        self.consumers.start_cancel_one(consumer_tag);
+    /// Cancel by wire tag, as in the ordinary lapin API.
+    pub async fn basic_cancel(&self, tag: ShortString, options: BasicCancelOptions) -> Result<()> {
+        self.basic_cancel_completion(tag, options)?.await
+    }
+
+    /// Native completion for the ordinary tag-addressed operation.
+    pub fn basic_cancel_completion(
+        &self,
+        tag: ShortString,
+        options: BasicCancelOptions,
+    ) -> Result<crate::Completion<()>> {
+        let target = self.consumers.get(&tag);
+        if let Some(consumer) = &target {
+            consumer.start_cancel();
+        }
+        self.do_basic_cancel_completion(tag, options, target)
+    }
+
+    /// Cancel or join the exact registration under the caller's operation turn.
+    /// A synchronous `Ok(None)` means the peer already retired it. `Ok(Some(()))`
+    /// settles an admitted exchange. The return value says whether an exchange
+    /// was admitted or joined.
+    pub fn observe_consumer_cancel(
+        &self,
+        consumer: &Consumer,
+        observer: impl FnOnce(Result<Option<()>>, Option<Error>) + Send + 'static,
+    ) -> bool {
+        if !self.status.connected() {
+            observer(Err(self.status.state_error("basic.cancel")), None);
+            return false;
+        }
+        let exchange = self.consumers.cancel_exact(consumer, |target, exchange| {
+            target.start_cancel();
+            crate::observe_claimed_dispatch(
+                || {
+                    self.do_basic_cancel_completion(
+                        target.tag(),
+                        BasicCancelOptions { nowait: false },
+                        Some(target),
+                    )
+                },
+                move |result, implied| exchange.finish(result, implied),
+            );
+        });
+        let exchange = match exchange {
+            Ok(Some(exchange)) => exchange,
+            Ok(None) => {
+                observer(Ok(None), None);
+                return false;
+            }
+            Err(error) => {
+                observer(Err(error), None);
+                return false;
+            }
+        };
+        crate::observe_claimed_dispatch(
+            || {
+                let (joined, resolver) = Promise::new_observed("basic.cancel joined");
+                self.internal_rpc.spawn_infallible(async move {
+                    let (result, implied) = exchange.wait().await;
+                    match implied {
+                        Some(cause) => resolver.settle_cancel(cause),
+                        None => resolver.complete(result),
+                    }
+                });
+                Ok(joined)
+            },
+            move |result, implied| observer(result.map(Some), implied),
+        );
+        true
     }
 
     fn acknowledgement_error(
@@ -751,22 +970,16 @@ impl Channel {
         method_id: Identifier,
     ) -> Result<()> {
         error!("Got a bad acknowledgement from server, closing channel");
-        let channel = self.clone();
-        let err = error.clone();
-        self.internal_rpc.spawn(async move {
-            channel
-                .do_channel_close(
-                    error.get_id(),
-                    error.get_message().clone(),
-                    class_id,
-                    method_id,
-                )
-                .await
-        });
-        Err(ErrorKind::ProtocolError(err).into())
+        self.reject_frame(self.id, error, class_id, method_id)
     }
 
-    fn on_connection_close_ok_sent(&self, error: Error) {
+    fn before_connection_close_ok(&self) {
+        // Connection.Blocked holds publications, not the peer's close reply.
+        // Shutdown/recovery has already poisoned ordinary frame admission.
+        self.connection_status.unblock();
+    }
+
+    pub(crate) fn on_connection_close_ok_sent(&self, error: Error) {
         self.internal_rpc.finish_connection_shutdown();
         if !self.recovery_config.can_recover(&error) {
             if let ErrorKind::ProtocolError(_) = error.kind() {
@@ -780,11 +993,11 @@ impl Channel {
     fn next_expected_close_ok_reply(&self) -> Option<Reply> {
         self.frames.next_expected_close_ok_reply(
             self.id,
-            ErrorKind::InvalidChannelState(
+            Error::from(ErrorKind::InvalidChannelState(
                 ChannelState::Closed,
                 "unexpected channel.close-ok received",
-            )
-            .into(),
+            ))
+            .with_remote_close(self.status.remote_close()),
         )
     }
 
@@ -794,7 +1007,11 @@ impl Channel {
 
     fn on_channel_close_ok_sent(&self, error: Option<Error>) {
         let err = error.clone().unwrap_or_else(|| {
-            ErrorKind::InvalidChannelState(ChannelState::Closing, "channel.close-ok sent").into()
+            Error::from(ErrorKind::InvalidChannelState(
+                ChannelState::Closing,
+                "channel.close-ok sent",
+            ))
+            .with_remote_close(self.status.remote_close())
         });
         self.poison(err.clone());
         self.set_closed(err);
@@ -825,22 +1042,52 @@ impl Channel {
         frame_max: FrameSize,
         heartbeat: Heartbeat,
     ) {
-        self.configuration
-            .negotiate(channel_max, frame_max, heartbeat);
+        // If we disable the heartbeat (0) but the server don't, follow it and enable it too
+        // If both us and the server want heartbeat enabled, pick the lowest value.
+        if self.configuration.heartbeat() == 0
+            || (heartbeat != 0 && heartbeat < self.configuration.heartbeat())
+        {
+            self.configuration.set_heartbeat(heartbeat);
+        }
+
+        if channel_max != 0 {
+            // 0 means we want to take the server's value
+            // If both us and the server specified a channel_max, pick the lowest value.
+            if self.configuration.channel_max() == 0
+                || channel_max < self.configuration.channel_max()
+            {
+                self.configuration.set_channel_max(channel_max);
+            }
+        }
+        if self.configuration.channel_max() == 0 {
+            self.configuration.set_channel_max(ChannelId::MAX);
+        }
+
+        if frame_max != 0 {
+            // 0 means we want to take the server's value
+            // If both us and the server specified a frame_max, pick the lowest value.
+            if self.configuration.frame_max() == 0 || frame_max < self.configuration.frame_max() {
+                self.configuration.set_frame_max(frame_max);
+            }
+        }
+        if self.configuration.frame_max() == 0 {
+            self.configuration.set_frame_max(FrameSize::MAX);
+        }
     }
 
     fn connection_process_error(
         &self,
         state: ConnectionState,
         step: Option<ConnectionStep>,
-        resolver: Option<PromiseResolver<Connection>>,
+        resolver: Option<HandshakeResolver>,
     ) -> Result<()> {
         error!(
             ?state,
             step = step.as_ref().map(ConnectionStep::name),
             "connection process error: invalid state"
         );
-        let error: Error = ErrorKind::InvalidConnectionState(state).into();
+        let error = Error::from(ErrorKind::InvalidConnectionState(state))
+            .with_remote_close(self.connection_status.remote_close());
         self.internal_rpc.set_connection_error(error.clone());
         if let Some((resolver, _)) = step.map(ConnectionStep::into_connection_resolver) {
             resolver.reject(error.clone());
@@ -870,12 +1117,14 @@ impl Channel {
                 let mechanism = auth_provider.mechanism();
                 let locale = configuration.amqp_locale.clone();
 
-                if !method
+                // Boundless: an unoffered mechanism fails the handshake, through
+                // the provider-failure exit below, before anything is sent.
+                let offered = method
                     .mechanisms
                     .to_string()
                     .split_whitespace()
-                    .any(|m| m == mechanism.as_str())
-                {
+                    .any(|m| m == mechanism.as_str());
+                if !offered {
                     error!(%mechanism, "unsupported mechanism");
                 }
                 if !method
@@ -919,14 +1168,26 @@ impl Channel {
                     .amqp_client_properties
                     .insert("capabilities".into(), AMQPValue::FieldTable(capabilities));
 
-                let auth_starter = auth_provider
-                    .auth_starter()
-                    .map_err(|message| Error::from(ErrorKind::AuthProviderError(message)))
-                    .inspect_err(|error| resolver.reject(error.clone()))?;
                 let channel = self.clone();
                 let client_properties = configuration.amqp_client_properties.clone();
-                let failure_resolver = resolver.clone();
+                let guard = AuthenticationGuard {
+                    resolver: Some(resolver.clone()),
+                    status: self.connection_status.clone(),
+                };
+                let unoffered = (!offered).then(|| ErrorKind::UnsupportedMechanism {
+                    mechanism: mechanism.clone(),
+                    offered: method.mechanisms.clone(),
+                });
                 self.internal_rpc.spawn(async move {
+                    if let Some(unoffered) = unoffered {
+                        return guard.finish(Err(unoffered.into()));
+                    }
+                    let auth_starter = match auth_provider.auth_starter_async().await {
+                        Ok(response) => response,
+                        Err(message) => {
+                            return guard.finish(Err(ErrorKind::AuthProviderError(message).into()));
+                        }
+                    };
                     let result = channel
                         .connection_start_ok(
                             client_properties,
@@ -938,10 +1199,7 @@ impl Channel {
                             auth_provider,
                         )
                         .await;
-                    if let Err(error) = &result {
-                        failure_resolver.reject(error.clone());
-                    }
-                    result
+                    guard.finish(result)
                 });
                 Ok(())
             }
@@ -965,19 +1223,21 @@ impl Channel {
             ConnectionStep::StartOk(resolver, connection, auth_provider)
             | ConnectionStep::SecureOk(resolver, connection, auth_provider) => {
                 let channel = self.clone();
-                let response = auth_provider
-                    .continue_auth(method.challenge)
-                    .map_err(|message| Error::from(ErrorKind::AuthProviderError(message)))
-                    .inspect_err(|error| resolver.reject(error.clone()))?;
-                let failure_resolver = resolver.clone();
+                let guard = AuthenticationGuard {
+                    resolver: Some(resolver.clone()),
+                    status: self.connection_status.clone(),
+                };
                 self.internal_rpc.spawn(async move {
+                    let response = match auth_provider.continue_auth_async(method.challenge).await {
+                        Ok(response) => response,
+                        Err(message) => {
+                            return guard.finish(Err(ErrorKind::AuthProviderError(message).into()));
+                        }
+                    };
                     let result = channel
                         .connection_secure_ok(response, resolver, connection, auth_provider)
                         .await;
-                    if let Err(error) = &result {
-                        failure_resolver.reject(error.clone());
-                    }
-                    result
+                    guard.finish(result)
                 });
                 Ok(())
             }
@@ -990,7 +1250,7 @@ impl Channel {
         method: protocol::connection::Tune,
         step: ConnectionStep,
     ) -> Result<()> {
-        trace!(?method, "Server sent Connection::Tune");
+        trace!("Server sent Connection::Tune");
 
         let state = self.connection_status.state();
         if state != ConnectionState::Connecting {
@@ -998,8 +1258,8 @@ impl Channel {
         }
 
         match step {
-            ConnectionStep::StartOk(resolver, connection, _)
-            | ConnectionStep::SecureOk(resolver, connection, _) => {
+            ConnectionStep::StartOk(resolver, connection, auth_provider)
+            | ConnectionStep::SecureOk(resolver, connection, auth_provider) => {
                 self.tune_connection_configuration(
                     method.channel_max,
                     method.frame_max,
@@ -1009,9 +1269,16 @@ impl Channel {
                 let channel = self.clone();
                 let configuration = self.configuration.clone();
                 let vhost = self.connection_status.vhost();
-                let failure_resolver = resolver.clone();
+                let guard = AuthenticationGuard {
+                    resolver: Some(resolver.clone()),
+                    status: self.connection_status.clone(),
+                };
                 self.internal_rpc.spawn(async move {
                     let result = async {
+                        auth_provider
+                            .finish_auth_async()
+                            .await
+                            .map_err(|reason| Error::from(ErrorKind::AuthProviderError(reason)))?;
                         channel
                             .connection_tune_ok(
                                 configuration.channel_max(),
@@ -1019,13 +1286,12 @@ impl Channel {
                                 configuration.heartbeat(),
                             )
                             .await?;
-                        channel.connection_open(vhost, resolver, connection).await
+                        channel
+                            .connection_open(vhost, Box::new(connection), resolver)
+                            .await
                     }
                     .await;
-                    if let Err(error) = &result {
-                        failure_resolver.reject(error.clone());
-                    }
-                    result
+                    guard.finish(result)
                 });
                 Ok(())
             }
@@ -1037,8 +1303,8 @@ impl Channel {
     fn on_connection_open_ok_received(
         &self,
         _: protocol::connection::OpenOk,
-        connection: Connection,
-        resolver: PromiseResolver<Connection>,
+        connection: Box<Connection>,
+        resolver: HandshakeResolver,
     ) -> Result<()> {
         let state = self.connection_status.state();
         if state != ConnectionState::Connecting {
@@ -1046,17 +1312,20 @@ impl Channel {
         }
 
         self.connection_status.set_state(ConnectionState::Connected);
-        resolver.resolve(connection);
+        resolver.resolve(*connection);
         self.events_sender.connected();
         Ok(())
     }
 
-    fn on_connection_close_received(&self, method: protocol::connection::Close) -> Result<()> {
+    fn on_connection_close_received(
+        &self,
+        method: protocol::connection::Close,
+        close: Arc<ReceivedClose>,
+    ) -> Result<()> {
         let error: Error = AMQPError::try_from(method.clone())
             .map(|error| {
                 error!(
                     channel=%self.id,
-                    ?method,
                     ?error,
                     "Connection closed",
                 );
@@ -1064,17 +1333,21 @@ impl Channel {
             })
             .unwrap_or_else(|error| {
                 error!(%error);
-                info!(channel=%self.id, ?method, "Connection closed");
+                info!(channel=%self.id, "Connection closed");
                 ErrorKind::InvalidConnectionState(ConnectionState::Closed).into()
             });
+        // Dispatch holds the shutdown guard and found no end selected: the
+        // accepted Close is this connection's end.
+        let error = self
+            .connection_status
+            .select_end(error.with_remote_close(Some(close)));
+        let handshake = self.connection_status.defer_handshake_close(error.clone());
         if self.recovery_config.can_recover(&error) {
             self.internal_rpc.init_connection_recovery(error.clone());
         } else {
-            let connection_resolver = self.frames.connection_resolver(self.id);
-            self.internal_rpc
-                .init_connection_shutdown(error.clone(), connection_resolver);
+            self.internal_rpc.init_connection_shutdown(error.clone());
         }
-        self.internal_rpc.send_connection_close_ok(error);
+        self.internal_rpc.send_connection_close_ok(error, handshake);
         Ok(())
     }
 
@@ -1096,7 +1369,8 @@ impl Channel {
 
     fn on_connection_close_ok_received(&self) -> Result<()> {
         self.internal_rpc.set_connection_closed(
-            ErrorKind::InvalidConnectionState(ConnectionState::Closed).into(),
+            Error::from(ErrorKind::InvalidConnectionState(ConnectionState::Closed))
+                .with_remote_close(self.connection_status.remote_close()),
         );
         Ok(())
     }
@@ -1116,11 +1390,9 @@ impl Channel {
 
     fn on_channel_flow_received(&self, method: protocol::channel::Flow) -> Result<()> {
         self.status.set_send_flow(method.active);
-        self.frames.set_flow(self.id, method.active);
         self.events_sender.send_flow(method.active);
-        self.wake();
         let channel = self.clone();
-        self.internal_rpc.spawn(async move {
+        self.internal_rpc.spawn_peer_reply(async move {
             channel
                 .channel_flow_ok(ChannelFlowOkOptions {
                     active: method.active,
@@ -1140,25 +1412,33 @@ impl Channel {
         Ok(())
     }
 
-    fn on_channel_close_received(&self, method: protocol::channel::Close) -> Result<()> {
+    fn on_channel_close_received(
+        &self,
+        method: protocol::channel::Close,
+        close: Arc<ReceivedClose>,
+    ) -> Result<()> {
         let error = AMQPError::try_from(method.clone()).map(|error| {
                 error!(
-                    channel=%self.id, ?method, ?error,
+                    channel=%self.id, ?error,
                     "Channel closed"
                 );
                 Error::from(ErrorKind::ProtocolError(error))
-            }).map_err(|error| info!(channel=%self.id, ?method, code_to_error=%error, "Channel closed with a non-error code")).ok();
+            }).map_err(|error| info!(channel=%self.id, code_to_error=%error, "Channel closed with a non-error code")).ok()
+            .map(|error| error.with_remote_close(Some(close)));
         self.set_closing(error.clone());
         let channel = self.clone();
         self.internal_rpc
-            .spawn(async move { channel.channel_close_ok(error).await });
+            .spawn_peer_reply(async move { channel.channel_close_ok(error).await });
         Ok(())
     }
 
     fn on_channel_close_ok_received(&self) -> Result<()> {
         self.set_closed(
-            ErrorKind::InvalidChannelState(ChannelState::Closed, "channel.close-ok received")
-                .into(),
+            Error::from(ErrorKind::InvalidChannelState(
+                ChannelState::Closed,
+                "channel.close-ok received",
+            ))
+            .with_remote_close(self.status.remote_close()),
         );
         Ok(())
     }
@@ -1281,20 +1561,20 @@ impl Channel {
         resolver: PromiseResolver<Option<BasicGetMessage>>,
     ) -> Result<()> {
         let class_id = method.get_amqp_class_id();
-        let poison = self.status.set_will_receive(class_id, DeliveryCause::Get);
-        self.basic_get_delivery.start_new_delivery(
-            BasicGetMessage::new(
-                self.id,
-                method.delivery_tag,
-                method.exchange,
-                method.routing_key,
-                method.redelivered,
-                method.message_count,
-                self.internal_rpc.clone(),
-                poison,
-            ),
-            resolver,
+        let killswitch = self.status.set_will_receive(class_id, DeliveryCause::Get)?;
+        let mut message = BasicGetMessage::new(
+            self.id,
+            method.delivery_tag,
+            method.exchange,
+            method.routing_key,
+            method.redelivered,
+            method.message_count,
+            self.internal_rpc.clone(),
+            killswitch,
         );
+        message.delivery.generation = self.status.generation();
+        self.basic_get_delivery
+            .start_new_delivery(message, resolver);
         Ok(())
     }
 
@@ -1324,6 +1604,7 @@ impl Channel {
         options: BasicConsumeOptions,
         arguments: FieldTable,
         original: Option<Consumer>,
+        slot: crate::limits::ConsumerSlot,
     ) -> Result<()> {
         let consumer = original.unwrap_or_else(|| {
             Consumer::new(
@@ -1336,47 +1617,63 @@ impl Channel {
             )
         });
         self.consumers
-            .register(method.consumer_tag, consumer.clone());
+            .register(method.consumer_tag, consumer.clone(), Some(slot));
         resolver.resolve(consumer);
         Ok(())
     }
 
     fn on_basic_deliver_received(&self, method: protocol::basic::Deliver) -> Result<()> {
         let class_id = method.get_amqp_class_id();
-        let consumer_tag = method.consumer_tag.clone();
-        let poison = self
+        let consumer = self.consumers.get(&method.consumer_tag);
+        let killswitch = self
             .status
-            .set_will_receive(class_id, DeliveryCause::Consume(consumer_tag.clone()));
-        self.consumers.start_delivery(&consumer_tag, || {
-            Delivery::new(
+            .set_will_receive(class_id, DeliveryCause::Consume(consumer.clone()))?;
+        if let Some(consumer) = consumer {
+            let mut delivery = Delivery::new(
                 self.id,
                 method.delivery_tag,
                 method.exchange,
                 method.routing_key,
                 method.redelivered,
                 Some(self.internal_rpc.clone()),
-                poison,
-            )
-        });
-        Ok(())
-    }
-
-    pub(crate) fn deregister_consumer(&self, consumer_tag: &str) {
-        self.consumers.deregister(consumer_tag);
-    }
-
-    fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        self.deregister_consumer(method.consumer_tag.as_str());
-        if !method.nowait {
-            let channel = self.clone();
-            self.internal_rpc
-                .spawn(async move { channel.basic_cancel_ok(method.consumer_tag).await });
+                Some(consumer.error()),
+                killswitch,
+            );
+            delivery.generation = self.status.generation();
+            consumer.start_new_delivery(delivery);
         }
         Ok(())
     }
 
-    fn on_basic_cancel_ok_received(&self, method: protocol::basic::CancelOk) -> Result<()> {
-        self.deregister_consumer(method.consumer_tag.as_str());
+    fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
+        self.consumers.deregister(method.consumer_tag.as_str());
+        if !method.nowait {
+            let channel = self.clone();
+            self.internal_rpc.spawn_peer_reply(async move {
+                channel.basic_cancel_ok(method.consumer_tag).await
+            });
+        }
+        Ok(())
+    }
+
+    fn on_basic_cancel_ok_received(
+        &self,
+        method: protocol::basic::CancelOk,
+        requested_tag: ShortString,
+        target: Option<Consumer>,
+    ) -> Result<()> {
+        if method.consumer_tag != requested_tag {
+            return self.handle_invalid_contents(
+                format!(
+                    "basic.cancel-ok named a different consumer on channel {}",
+                    self.id
+                ),
+                method.get_amqp_class_id(),
+                method.get_amqp_method_id(),
+            );
+        }
+        self.consumers
+            .finish_cancel(&requested_tag, target.as_ref());
         Ok(())
     }
 
@@ -1444,22 +1741,17 @@ impl Channel {
 
     fn on_basic_return_received(&self, method: protocol::basic::Return) -> Result<()> {
         let class_id = method.get_amqp_class_id();
-        let poison = self
+        let killswitch = self
             .status
-            .set_will_receive(class_id, DeliveryCause::Return);
+            .set_will_receive(class_id, DeliveryCause::Return)?;
         self.returned_messages
             .start_new_delivery(BasicReturnMessage::new(
                 method.exchange,
                 method.routing_key,
                 method.reply_code,
                 method.reply_text,
-                poison,
+                killswitch,
             ));
-        Ok(())
-    }
-
-    fn on_basic_qos_ok_received(&self, prefetch_count: ShortUInt, global: Boolean) -> Result<()> {
-        self.status.set_qos(prefetch_count, global);
         Ok(())
     }
 
@@ -1482,3 +1774,299 @@ impl Channel {
 include!(concat!(env!("OUT_DIR"), "/channel.rs"));
 #[cfg(not(feature = "codegen"))]
 include!("generated/channel.rs");
+
+// A handshake waiter must also finish when its asynchronous authentication
+// future is canceled before the next connection step is installed.
+struct AuthenticationGuard {
+    resolver: Option<HandshakeResolver>,
+    status: ConnectionStatus,
+}
+impl AuthenticationGuard {
+    fn finish(mut self, result: Result<()>) -> Result<()> {
+        let result = result.map_err(|error| error.with_remote_close(self.status.remote_close()));
+        match self.resolver.take() {
+            Some(resolver) => resolver.finish_auth(result),
+            None => result,
+        }
+    }
+}
+impl Drop for AuthenticationGuard {
+    fn drop(&mut self) {
+        if let Some(resolver) = self.resolver.take() {
+            let error = Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionAborted))
+                .with_remote_close(self.status.remote_close());
+            resolver.reject(error);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod topology_collection_tests;
+
+#[cfg(all(test, feature = "tokio"))]
+mod completion_tests;
+
+#[cfg(all(test, feature = "tokio"))]
+mod partial_get_tests {
+    use super::*;
+    use crate::{
+        ConnectionProperties, configuration::Configuration, events::Events, heartbeat::Heartbeat,
+        internal_rpc::InternalRPC, secret_update::SecretUpdate, socket_state::SocketState,
+    };
+
+    fn channel() -> (Channel, InternalRPC<crate::runtime::DefaultRuntimeKit>) {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        let configuration = Configuration::new(
+            &"amqp://localhost/%2f".parse().unwrap(),
+            ConnectionProperties::default().enable_auto_recover(),
+        );
+        let connection_status = ConnectionStatus::default();
+        let socket = SocketState::default();
+        let frames = Frames::default();
+        let rpc = InternalRPC::new(
+            runtime.clone(),
+            Heartbeat::new(connection_status.clone(), runtime.clone()),
+            SecretUpdate::new(
+                connection_status.clone(),
+                runtime,
+                configuration.auth_provider.clone(),
+            ),
+            frames.clone(),
+            socket.handle(),
+            connection_status.clone(),
+        );
+        let recovery = configuration.recovery_config();
+        let channel = Channel::new(
+            1,
+            configuration.negotiated_config,
+            connection_status,
+            socket.handle(),
+            rpc.handle(),
+            frames,
+            None,
+            recovery,
+            Events::new().sender(),
+            None,
+            None,
+        );
+        channel.set_state(ChannelState::Connected);
+        (channel, rpc)
+    }
+
+    fn partial(channel: &Channel) -> (Promise<Option<BasicGetMessage>>, crate::limits::Budget) {
+        let (promise, resolver) = Promise::new("partial basic.get");
+        channel
+            .on_basic_get_ok_received(
+                protocol::basic::GetOk {
+                    delivery_tag: 1,
+                    redelivered: false,
+                    exchange: "".into(),
+                    routing_key: "".into(),
+                    message_count: 0,
+                },
+                resolver,
+            )
+            .unwrap();
+        let budget = crate::limits::Budget::new(crate::ReceiveLimits {
+            message_bytes: 4,
+            retained_bytes: 4,
+            retained_messages: 1,
+        });
+        channel.basic_get_delivery.handle_content_header_frame(
+            4,
+            BasicProperties::default(),
+            Some(budget.reserve(4).unwrap()),
+        );
+        channel.basic_get_delivery.handle_body_frame(2, vec![1, 2]);
+        assert!(promise.try_wait().is_none());
+        assert!(budget.reserve(4).is_err());
+        (promise, budget)
+    }
+
+    #[test]
+    fn partial_get_ends_on_every_channel_terminal_path() {
+        for path in [
+            "closing",
+            "closing_error",
+            "closed",
+            "error",
+            "recovery",
+            "reset",
+        ] {
+            let (channel, _rpc) = channel();
+            let (promise, budget) = partial(&channel);
+            let cause = ErrorKind::MissingHeartbeatError.into();
+            match path {
+                "closing" => channel.set_closing(None),
+                "closing_error" => channel.set_closing(Some(cause)),
+                "closed" => channel.set_closed(cause),
+                "error" => channel.set_connection_error(cause),
+                "recovery" => {
+                    channel.init_recovery(cause);
+                }
+                "reset" => {
+                    channel.status.set_reconnecting(cause, channel.topology());
+                    channel.update_recovery();
+                }
+                _ => unreachable!(),
+            }
+            let result = promise
+                .try_wait()
+                .unwrap_or_else(|| panic!("{path} left basic.get pending"));
+            let error = result.unwrap_err();
+            if path == "closing" {
+                assert!(matches!(
+                    error.kind(),
+                    ErrorKind::InvalidChannelState(ChannelState::Closing, _)
+                ));
+            } else {
+                assert!(
+                    matches!(error.kind(), ErrorKind::MissingHeartbeatError),
+                    "{path} lost the known cause: {error:?}"
+                );
+            }
+            assert!(
+                budget.reserve(4).is_ok(),
+                "{path} retained the partial body"
+            );
+            channel.set_closed(ErrorKind::StaleGeneration.into());
+            assert!(promise.try_wait().is_none(), "{path} completed twice");
+        }
+    }
+
+    #[test]
+    fn a_completed_get_survives_channel_failure() {
+        let (channel, _rpc) = channel();
+        let (promise, budget) = partial(&channel);
+        channel.basic_get_delivery.handle_body_frame(0, vec![3, 4]);
+        channel.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+        let message = promise.try_wait().unwrap().unwrap().unwrap();
+        assert_eq!(message.data, [1, 2, 3, 4]);
+        assert!(budget.reserve(4).is_err());
+        drop(message);
+        assert!(budget.reserve(4).is_ok());
+    }
+
+    #[test]
+    fn partial_get_cancellation_releases_once_and_preserves_its_first_cause() {
+        let (channel, _rpc) = channel();
+        let (promise, budget) = partial(&channel);
+        channel
+            .basic_get_delivery
+            .cancel(ErrorKind::MissingHeartbeatError.into());
+        channel
+            .basic_get_delivery
+            .cancel(ErrorKind::StaleGeneration.into());
+        assert!(budget.reserve(4).is_ok());
+        assert!(
+            matches!(promise.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+        );
+        assert!(promise.try_wait().is_none());
+    }
+}
+
+#[cfg(all(test, feature = "tokio"))]
+mod authentication_step_tests {
+    use super::*;
+    use crate::{
+        ConnectionProperties, configuration::Configuration, events::Events, heartbeat::Heartbeat,
+        internal_rpc::InternalRPC, secret_update::SecretUpdate, socket_state::SocketState,
+    };
+
+    fn channel() -> (Channel, InternalRPC<crate::runtime::DefaultRuntimeKit>) {
+        let runtime = crate::runtime::default_runtime().unwrap();
+        let configuration = Configuration::new(
+            &"amqp://localhost/%2f".parse().unwrap(),
+            ConnectionProperties::default().enable_auto_recover(),
+        );
+        let connection_status = ConnectionStatus::default();
+        let socket = SocketState::default();
+        let frames = Frames::default();
+        let rpc = InternalRPC::new(
+            runtime.clone(),
+            Heartbeat::new(connection_status.clone(), runtime.clone()),
+            SecretUpdate::new(
+                connection_status.clone(),
+                runtime,
+                configuration.auth_provider.clone(),
+            ),
+            frames.clone(),
+            socket.handle(),
+            connection_status.clone(),
+        );
+        let recovery = configuration.recovery_config();
+        let channel = Channel::new(
+            1,
+            configuration.negotiated_config,
+            connection_status,
+            socket.handle(),
+            rpc.handle(),
+            frames,
+            None,
+            recovery,
+            Events::new().sender(),
+            None,
+            None,
+        );
+        channel.set_state(ChannelState::Connected);
+        (channel, rpc)
+    }
+
+    #[test]
+    fn authentication_step_waiters_finish_when_their_frames_are_written() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+        for secure in [false, true] {
+            let (channel, _rpc) = channel();
+            let uri = "amqp://localhost/%2f".parse().unwrap();
+            let configuration = Configuration::new(&uri, ConnectionProperties::default());
+            let auth = configuration.auth_provider.clone();
+            let connection = Connection::for_reconnect(
+                configuration,
+                channel.connection_status.clone(),
+                channel.internal_rpc.clone(),
+                Events::new(),
+            );
+            let (overall, resolver) = HandshakeResolver::new();
+            let mut future: Pin<Box<dyn Future<Output = Result<()>>>> = if secure {
+                Box::pin(channel.connection_secure_ok(
+                    "response".into(),
+                    resolver,
+                    connection,
+                    auth,
+                ))
+            } else {
+                Box::pin(channel.connection_start_ok(
+                    FieldTable::default(),
+                    "PLAIN".into(),
+                    "response".into(),
+                    "en_US".into(),
+                    resolver,
+                    connection,
+                    auth,
+                ))
+            };
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            let frame = channel.frames.pop(true).unwrap();
+            frame.into_serialized_frame(1).1.resolve();
+            assert!(
+                matches!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+                "authentication step stayed pending after its frame was written"
+            );
+            assert!(
+                overall.try_wait().is_none(),
+                "writing a step completed the whole handshake"
+            );
+            let step = channel.frames.find_connection_step(channel.id).unwrap();
+            let (resolver, _) = step.into_connection_resolver();
+            resolver.reject(ErrorKind::MissingHeartbeatError.into());
+            assert!(
+                matches!(overall.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+            );
+        }
+    }
+}

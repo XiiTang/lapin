@@ -237,6 +237,23 @@ mod tests {
         assert_eq!(second_waiter.try_wait(), Some(Ok(())));
     }
 
+    #[tokio::test]
+    async fn reset_reports_the_original_failure_and_confirms_the_new_tag_one_publish() {
+        let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
+        let old = acknowledgements.register_pending();
+        let waiter = acknowledgements.wait_for_pending().unwrap();
+        let original = Error::other("the previous connection ended");
+        acknowledgements.reset(original.clone());
+        assert_eq!(waiter.try_wait(), Some(Err(original.clone())));
+        assert_eq!(old.await.unwrap_err(), original);
+
+        let new = acknowledgements.register_pending();
+        let waiter = acknowledgements.wait_for_pending().unwrap();
+        acknowledgements.ack(1).unwrap();
+        assert!(matches!(new.await.unwrap(), Confirmation::Ack(_)));
+        assert_eq!(waiter.try_wait(), Some(Ok(())));
+    }
+
     #[test]
     fn waiter_snapshot_excludes_later_publishes() {
         let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());

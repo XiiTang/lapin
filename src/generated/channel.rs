@@ -217,7 +217,7 @@ use options::*;
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum Reply {
     ConnectionStep(ConnectionStep),
-    BasicQosOk(PromiseResolver<()>, ShortUInt, Boolean),
+    BasicQosOk(PromiseResolver<()>),
     BasicConsumeOk(
         PromiseResolver<Consumer>,
         Option<Arc<ChannelCloser>>,
@@ -225,10 +225,12 @@ pub(crate) enum Reply {
         BasicConsumeOptions,
         FieldTable,
         Option<Consumer>,
+        crate::limits::ConsumerSlot,
     ),
-    BasicCancelOk(PromiseResolver<()>),
+    BasicCancelOk(PromiseResolver<()>, ShortString, Option<Consumer>),
     BasicGetOk(PromiseResolver<Option<BasicGetMessage>>),
     BasicRecoverOk(PromiseResolver<()>),
+    ConnectionOpenOk(PromiseResolver<()>, Box<Connection>, HandshakeResolver),
     ConnectionCloseOk(PromiseResolver<()>),
     ConnectionUpdateSecretOk(PromiseResolver<()>),
     ChannelOpenOk(PromiseResolver<Channel>, Channel),
@@ -389,7 +391,7 @@ impl Channel {
                 self.receive_confirm_select_ok(m)
             }
             m => {
-                error!("The client should not receive this method");
+                error!(method=?m, "The client should not receive this method");
                 self.handle_invalid_contents(
                     format!("unexpected method received on channel {}", self.id),
                     m.get_amqp_class_id(),
@@ -408,38 +410,41 @@ impl Channel {
     /// (`true`).
     ///
     /// Call this before [`Channel::basic_consume`] to control back-pressure.
-    ///
-    /// The settings confirmed by the broker are recorded in
-    /// [`ChannelStatus::qos`](crate::ChannelStatus::qos) and resent when the
-    /// channel is recovered, before the recovered consumers are recreated, so that
-    /// they keep their prefetch limit. Consumers you register yourself as soon as
-    /// recovery completes may still race ahead of that replay; call `basic_qos`
-    /// again before them if the limit matters.
     pub async fn basic_qos(
         &self,
         prefetch_count: ShortUInt,
         options: BasicQosOptions,
     ) -> Result<()> {
+        self.basic_qos_completion(prefetch_count, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_qos_completion(
+        &self,
+        prefetch_count: ShortUInt,
+        options: BasicQosOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.qos"));
         }
 
-        prefetch_count.check_sendable()?;
         let BasicQosOptions { global } = options;
         let (promise, resolver) = Promise::new("basic.qos");
-        let reply = Reply::BasicQosOk(resolver.clone(), prefetch_count, global);
+        let reply = Reply::BasicQosOk(resolver.clone());
         let method = AMQPClass::Basic(protocol::basic::AMQPMethod::Qos(protocol::basic::Qos {
             prefetch_count,
             global,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_qos_ok(&self, method: protocol::basic::QosOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -450,10 +455,11 @@ impl Channel {
             .frames
             .find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::BasicQosOk(..)))
         {
-            Some(Reply::BasicQosOk(resolver, prefetch_count, global)) => fwd_res(
-                self.on_basic_qos_ok_received(prefetch_count, global),
-                Some(resolver),
-            ),
+            Some(Reply::BasicQosOk(resolver)) => {
+                let res = Ok(());
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected basic qos-ok received on channel {}, was awaiting for {:?}",
@@ -478,13 +484,24 @@ impl Channel {
         arguments: FieldTable,
         original: Option<Consumer>,
     ) -> Result<Consumer> {
+        self.do_basic_consume_completion(queue, consumer_tag, options, arguments, original)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn do_basic_consume_completion(
+        &self,
+        queue: ShortString,
+        consumer_tag: ShortString,
+        options: BasicConsumeOptions,
+        arguments: FieldTable,
+        original: Option<Consumer>,
+    ) -> Result<crate::Completion<Consumer>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.consume"));
         }
 
-        queue.check_sendable()?;
-        consumer_tag.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let BasicConsumeOptions {
             no_local,
@@ -492,6 +509,7 @@ impl Channel {
             exclusive,
             nowait,
         } = options;
+        let slot = self.configuration.consumer_slots.acquire()?;
         let (promise, resolver) = Promise::new("basic.consume");
         let reply = Reply::BasicConsumeOk(
             resolver.clone(),
@@ -500,6 +518,7 @@ impl Channel {
             options,
             creation_arguments,
             original,
+            slot,
         );
         let nowait_reply = nowait.then(|| protocol::basic::ConsumeOk {
             consumer_tag: consumer_tag.clone(),
@@ -516,6 +535,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -525,7 +545,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_basic_consume_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_consume_ok(&self, method: protocol::basic::ConsumeOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -542,17 +562,16 @@ impl Channel {
                 options,
                 creation_arguments,
                 original,
-            )) => fwd_res(
-                self.on_basic_consume_ok_received(
-                    method,
-                    resolver,
-                    channel_closer,
-                    queue,
-                    options,
-                    creation_arguments,
-                    original,
-                ),
-                None,
+                slot,
+            )) => self.on_basic_consume_ok_received(
+                method,
+                resolver,
+                channel_closer,
+                queue,
+                options,
+                creation_arguments,
+                original,
+                slot,
             ),
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -573,20 +592,22 @@ impl Channel {
     /// Prefer calling this over simply dropping the [`Consumer`]: an explicit cancel
     /// sends the cancellation through the server so that no further messages are
     /// delivered, whereas a drop only discards already-delivered ones.
-    pub async fn basic_cancel(
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn do_basic_cancel_completion(
         &self,
         consumer_tag: ShortString,
         options: BasicCancelOptions,
-    ) -> Result<()> {
+        target: Option<Consumer>,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.cancel"));
         }
 
-        consumer_tag.check_sendable()?;
-        self.before_basic_cancel(consumer_tag.as_str());
+        let requested_tag = consumer_tag.clone();
         let BasicCancelOptions { nowait } = options;
         let (promise, resolver) = Promise::new("basic.cancel");
-        let reply = Reply::BasicCancelOk(resolver.clone());
+        let reply = Reply::BasicCancelOk(resolver.clone(), requested_tag.clone(), target.clone());
         let nowait_reply = nowait.then(|| protocol::basic::CancelOk {
             consumer_tag: consumer_tag.clone(),
         });
@@ -597,16 +618,21 @@ impl Channel {
             },
         ));
 
-        self.send_method_frame(
-            method,
-            Box::new(resolver.clone()),
-            Some(ExpectedReply(reply, Box::new(resolver))),
-            None,
-        );
+        self.admit_frames(&method)?;
         if let Some(nowait_reply) = nowait_reply {
-            self.receive_basic_cancel_ok(nowait_reply)?;
+            self.send_method_frame(method, Box::new(resolver.clone()), None, None);
+            let result = self.on_basic_cancel_ok_received(nowait_reply, requested_tag, target);
+            resolver.complete(result.clone());
+            result?;
+        } else {
+            self.send_method_frame(
+                method,
+                Box::new(resolver.clone()),
+                Some(ExpectedReply(reply, Box::new(resolver))),
+                None,
+            );
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_cancel(&self, method: protocol::basic::Cancel) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -616,18 +642,27 @@ impl Channel {
     }
     /// Server confirmation that the consumer identified by the consumer tag has been cancelled.
     async fn basic_cancel_ok(&self, consumer_tag: ShortString) -> Result<()> {
+        self.basic_cancel_ok_completion(consumer_tag)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn basic_cancel_ok_completion(
+        &self,
+        consumer_tag: ShortString,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.cancel-ok"));
         }
 
-        consumer_tag.check_sendable()?;
         let (promise, resolver) = Promise::new("basic.cancel-ok");
         let method = AMQPClass::Basic(protocol::basic::AMQPMethod::CancelOk(
             protocol::basic::CancelOk { consumer_tag },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_cancel_ok(&self, method: protocol::basic::CancelOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -637,8 +672,10 @@ impl Channel {
         match self.frames.find_expected_reply(self.id, |reply| {
             matches!(&reply.0, Reply::BasicCancelOk(..))
         }) {
-            Some(Reply::BasicCancelOk(resolver)) => {
-                fwd_res(self.on_basic_cancel_ok_received(method), Some(resolver))
+            Some(Reply::BasicCancelOk(resolver, requested_tag, target)) => {
+                let res = self.on_basic_cancel_ok_received(method, requested_tag, target);
+                resolver.complete(res.clone());
+                res
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -675,10 +712,26 @@ impl Channel {
         payload: &[u8],
         properties: BasicProperties,
     ) -> Result<PublisherConfirm> {
+        self.basic_publish_completion(exchange, routing_key, options, payload, properties)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_publish_completion(
+        &self,
+        exchange: ShortString,
+        routing_key: ShortString,
+        options: BasicPublishOptions,
+        payload: &[u8],
+        properties: BasicProperties,
+    ) -> Result<crate::Completion<PublisherConfirm>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.publish"));
         }
 
+        self.admit_publish(&exchange, &routing_key, options, &properties)?;
+        let start_hook_res = self.before_basic_publish();
         let BasicPublishOptions {
             mandatory,
             immediate,
@@ -692,9 +745,53 @@ impl Channel {
             },
         ));
 
-        let frames = self.method_frames_with_body(method, payload, properties)?;
-        self.send_method_frames_with_body("basic.publish", frames)
-            .await
+        self.send_method_frame_with_body(
+            "basic.publish",
+            method,
+            payload,
+            properties,
+            start_hook_res,
+        )
+    }
+    /// Admit a publication: install `confirmed` as the sink of its individual
+    /// broker confirmation, then send it and return its write receiver.
+    /// A write failure cannot drop the confirmation into the legacy aggregate
+    /// drain. The sink is installed after the confirmation is registered and
+    /// before the frames are queued, so the broker cannot confirm before it
+    /// exists: an Ack or Nack reaches it on the I/O thread in wire order, before
+    /// a later frame such as a Connection.Close is processed.
+    pub fn basic_publish_split_completion(
+        &self,
+        exchange: ShortString,
+        routing_key: ShortString,
+        options: BasicPublishOptions,
+        payload: &[u8],
+        properties: BasicProperties,
+        confirmed: impl FnOnce(Result<Confirmation>) + Send + 'static,
+    ) -> Result<crate::Completion<()>> {
+        if !self.status.connected() {
+            return Err(self.status.state_error("basic.publish"));
+        }
+        self.admit_publish(&exchange, &routing_key, options, &properties)?;
+        drop(
+            self.before_basic_publish()
+                .unwrap_or_else(|| PublisherConfirm::not_requested(self.returned_messages.clone()))
+                .into_completion()
+                .with_sink(confirmed),
+        );
+        let BasicPublishOptions {
+            mandatory,
+            immediate,
+        } = options;
+        let method = AMQPClass::Basic(protocol::basic::AMQPMethod::Publish(
+            protocol::basic::Publish {
+                exchange,
+                routing_key,
+                mandatory,
+                immediate,
+            },
+        ));
+        self.send_method_frame_with_body_completion("basic.publish", method, payload, properties)
     }
     fn receive_basic_return(&self, method: protocol::basic::Return) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -720,11 +817,22 @@ impl Channel {
         options: BasicGetOptions,
         original: Option<PromiseResolver<Option<BasicGetMessage>>>,
     ) -> Result<Option<BasicGetMessage>> {
+        self.do_basic_get_completion(queue, options, original)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn do_basic_get_completion(
+        &self,
+        queue: ShortString,
+        options: BasicGetOptions,
+        original: Option<PromiseResolver<Option<BasicGetMessage>>>,
+    ) -> Result<crate::Completion<Option<BasicGetMessage>>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.get"));
         }
 
-        queue.check_sendable()?;
         let BasicGetOptions { no_ack } = options;
         let (promise, resolver) = Promise::new("basic.get");
         let reply = Reply::BasicGetOk(resolver.clone());
@@ -733,6 +841,7 @@ impl Channel {
             no_ack,
         }));
 
+        self.admit_frames(&method)?;
         let resolver = original.unwrap_or(resolver);
         self.send_method_frame(
             method,
@@ -740,7 +849,7 @@ impl Channel {
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_get_ok(&self, method: protocol::basic::GetOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -751,9 +860,7 @@ impl Channel {
             .frames
             .find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::BasicGetOk(..)))
         {
-            Some(Reply::BasicGetOk(resolver)) => {
-                fwd_res(self.on_basic_get_ok_received(method, resolver), None)
-            }
+            Some(Reply::BasicGetOk(resolver)) => self.on_basic_get_ok_received(method, resolver),
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected basic get-ok received on channel {}, was awaiting for {:?}",
@@ -784,11 +891,20 @@ impl Channel {
         delivery_tag: LongLongUInt,
         options: BasicAckOptions,
     ) -> Result<()> {
+        self.basic_ack_completion(delivery_tag, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_ack_completion(
+        &self,
+        delivery_tag: LongLongUInt,
+        options: BasicAckOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.ack"));
         }
 
-        delivery_tag.check_sendable()?;
         let BasicAckOptions { multiple } = options;
         let (promise, resolver) = Promise::new("basic.ack");
         let method = AMQPClass::Basic(protocol::basic::AMQPMethod::Ack(protocol::basic::Ack {
@@ -796,9 +912,10 @@ impl Channel {
             multiple,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_basic_ack_sent(multiple, delivery_tag);
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_ack(&self, method: protocol::basic::Ack) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -823,11 +940,20 @@ impl Channel {
         delivery_tag: LongLongUInt,
         options: BasicRejectOptions,
     ) -> Result<()> {
+        self.basic_reject_completion(delivery_tag, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_reject_completion(
+        &self,
+        delivery_tag: LongLongUInt,
+        options: BasicRejectOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.reject"));
         }
 
-        delivery_tag.check_sendable()?;
         let BasicRejectOptions { requeue } = options;
         let (promise, resolver) = Promise::new("basic.reject");
         let method = AMQPClass::Basic(protocol::basic::AMQPMethod::Reject(
@@ -837,8 +963,9 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
-        promise.await
+        Ok(promise)
     }
     /// Ask the server to redeliver all unacknowledged messages (fire-and-forget).
     ///
@@ -851,6 +978,15 @@ impl Channel {
     /// Prefer [`Channel::basic_recover`] unless you specifically need
     /// fire-and-forget semantics.
     pub async fn basic_recover_async(&self, options: BasicRecoverAsyncOptions) -> Result<()> {
+        self.basic_recover_async_completion(options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_recover_async_completion(
+        &self,
+        options: BasicRecoverAsyncOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.recover-async"));
         }
@@ -861,9 +997,10 @@ impl Channel {
             protocol::basic::RecoverAsync { requeue },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_basic_recover_async_sent();
-        promise.await
+        Ok(promise)
     }
     /// Ask the server to redeliver all unacknowledged messages.
     ///
@@ -873,6 +1010,15 @@ impl Channel {
     /// to a different consumer; if `false` they are redelivered to the original
     /// consumer.
     pub async fn basic_recover(&self, options: BasicRecoverOptions) -> Result<()> {
+        self.basic_recover_completion(options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_recover_completion(
+        &self,
+        options: BasicRecoverOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.recover"));
         }
@@ -884,13 +1030,14 @@ impl Channel {
             protocol::basic::Recover { requeue },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_recover_ok(&self, method: protocol::basic::RecoverOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -901,7 +1048,9 @@ impl Channel {
             matches!(&reply.0, Reply::BasicRecoverOk(..))
         }) {
             Some(Reply::BasicRecoverOk(resolver)) => {
-                fwd_res(self.on_basic_recover_ok_received(), Some(resolver))
+                let res = self.on_basic_recover_ok_received();
+                resolver.complete(res.clone());
+                res
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -928,11 +1077,20 @@ impl Channel {
         delivery_tag: LongLongUInt,
         options: BasicNackOptions,
     ) -> Result<()> {
+        self.basic_nack_completion(delivery_tag, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn basic_nack_completion(
+        &self,
+        delivery_tag: LongLongUInt,
+        options: BasicNackOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.nack"));
         }
 
-        delivery_tag.check_sendable()?;
         let BasicNackOptions { multiple, requeue } = options;
         let (promise, resolver) = Promise::new("basic.nack");
         let method = AMQPClass::Basic(protocol::basic::AMQPMethod::Nack(protocol::basic::Nack {
@@ -941,9 +1099,10 @@ impl Channel {
             requeue,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_basic_nack_sent(multiple, delivery_tag);
-        promise.await
+        Ok(promise)
     }
     fn receive_basic_nack(&self, method: protocol::basic::Nack) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -969,10 +1128,34 @@ impl Channel {
         mechanism: ShortString,
         response: LongString,
         locale: ShortString,
-        conn_resolver: PromiseResolver<Connection>,
+        conn_resolver: HandshakeResolver,
         connection: Connection,
         auth_provider: Arc<dyn AuthProvider>,
     ) -> Result<()> {
+        self.connection_start_ok_completion(
+            client_properties,
+            mechanism,
+            response,
+            locale,
+            conn_resolver,
+            connection,
+            auth_provider,
+        )?
+        .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn connection_start_ok_completion(
+        &self,
+        client_properties: FieldTable,
+        mechanism: ShortString,
+        response: LongString,
+        locale: ShortString,
+        conn_resolver: HandshakeResolver,
+        connection: Connection,
+        auth_provider: Arc<dyn AuthProvider>,
+    ) -> Result<crate::Completion<()>> {
         let (promise, resolver) = Promise::new("connection.start-ok");
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::StartOk(
             protocol::connection::StartOk {
@@ -983,6 +1166,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -996,7 +1180,7 @@ impl Channel {
             )),
             Some(resolver),
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_connection_secure(&self, method: protocol::connection::Secure) -> Result<()> {
         self.assert_channel0(method.get_amqp_class_id(), method.get_amqp_method_id())?;
@@ -1013,15 +1197,29 @@ impl Channel {
     async fn connection_secure_ok(
         &self,
         response: LongString,
-        conn_resolver: PromiseResolver<Connection>,
+        conn_resolver: HandshakeResolver,
         connection: Connection,
         auth_provider: Arc<dyn AuthProvider>,
     ) -> Result<()> {
+        self.connection_secure_ok_completion(response, conn_resolver, connection, auth_provider)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn connection_secure_ok_completion(
+        &self,
+        response: LongString,
+        conn_resolver: HandshakeResolver,
+        connection: Connection,
+        auth_provider: Arc<dyn AuthProvider>,
+    ) -> Result<crate::Completion<()>> {
         let (promise, resolver) = Promise::new("connection.secure-ok");
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::SecureOk(
             protocol::connection::SecureOk { response },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1035,7 +1233,7 @@ impl Channel {
             )),
             Some(resolver),
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_connection_tune(&self, method: protocol::connection::Tune) -> Result<()> {
         self.assert_channel0(method.get_amqp_class_id(), method.get_amqp_method_id())?;
@@ -1055,9 +1253,18 @@ impl Channel {
         frame_max: LongUInt,
         heartbeat: ShortUInt,
     ) -> Result<()> {
-        channel_max.check_sendable()?;
-        frame_max.check_sendable()?;
-        heartbeat.check_sendable()?;
+        self.connection_tune_ok_completion(channel_max, frame_max, heartbeat)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn connection_tune_ok_completion(
+        &self,
+        channel_max: ShortUInt,
+        frame_max: LongUInt,
+        heartbeat: ShortUInt,
+    ) -> Result<crate::Completion<()>> {
         let (promise, resolver) = Promise::new("connection.tune-ok");
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::TuneOk(
             protocol::connection::TuneOk {
@@ -1067,29 +1274,43 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
-        promise.await
+        Ok(promise)
     }
     /// Client request to open a virtual host, completing the connection handshake.
     pub(crate) async fn connection_open(
         &self,
         virtual_host: ShortString,
-        conn_resolver: PromiseResolver<Connection>,
-        connection: Connection,
+        connection: Box<Connection>,
+        conn_resolver: HandshakeResolver,
     ) -> Result<()> {
+        self.connection_open_completion(virtual_host, connection, conn_resolver)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub(crate) fn connection_open_completion(
+        &self,
+        virtual_host: ShortString,
+        connection: Box<Connection>,
+        conn_resolver: HandshakeResolver,
+    ) -> Result<crate::Completion<()>> {
         let (promise, resolver) = Promise::new("connection.open");
-        let reply = Reply::ConnectionStep(ConnectionStep::Open(conn_resolver, connection));
+        let reply = Reply::ConnectionOpenOk(resolver.clone(), connection, conn_resolver);
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::Open(
             protocol::connection::Open { virtual_host },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
-            Some(ExpectedReply(reply, Box::new(resolver.clone()))),
-            Some(resolver),
+            Some(ExpectedReply(reply, Box::new(resolver))),
+            None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_connection_open_ok(&self, method: protocol::connection::OpenOk) -> Result<()> {
         self.assert_channel0(method.get_amqp_class_id(), method.get_amqp_method_id())?;
@@ -1097,11 +1318,14 @@ impl Channel {
             return Err(self.status.state_error("connection.open-ok"));
         }
 
-        match self.frames.find_connection_step(self.id) {
-            Some(ConnectionStep::Open(conn_resolver, connection)) => fwd_res(
-                self.on_connection_open_ok_received(method, connection, conn_resolver),
-                None,
-            ),
+        match self.frames.find_expected_reply(self.id, |reply| {
+            matches!(&reply.0, Reply::ConnectionOpenOk(..))
+        }) {
+            Some(Reply::ConnectionOpenOk(resolver, connection, conn_resolver)) => {
+                let res = self.on_connection_open_ok_received(method, connection, conn_resolver);
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected connection open-ok received on channel {}, was awaiting for {:?}",
@@ -1123,10 +1347,19 @@ impl Channel {
         class_id: ShortUInt,
         method_id: ShortUInt,
     ) -> Result<()> {
-        reply_code.check_sendable()?;
-        reply_text.check_sendable()?;
-        class_id.check_sendable()?;
-        method_id.check_sendable()?;
+        self.connection_close_completion(reply_code, reply_text, class_id, method_id)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub(crate) fn connection_close_completion(
+        &self,
+        reply_code: ShortUInt,
+        reply_text: ShortString,
+        class_id: ShortUInt,
+        method_id: ShortUInt,
+    ) -> Result<crate::Completion<()>> {
         let (promise, resolver) = Promise::new("connection.close");
         let reply = Reply::ConnectionCloseOk(resolver.clone());
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::Close(
@@ -1138,31 +1371,68 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_connection_close(&self, method: protocol::connection::Close) -> Result<()> {
-        self.assert_channel0(method.get_amqp_class_id(), method.get_amqp_method_id())?;
-        if !self.status.can_receive_messages() {
-            return Err(self.status.state_error("connection.close"));
+        let validation = self.validate_channel0();
+        let rejected_channel = validation.is_err();
+        let validation = validation.and_then(|()| {
+            if self.status.can_receive_messages() {
+                Ok(())
+            } else {
+                Err(self.status.state_error("connection.close"))
+            }
+        });
+        let existing = self.connection_status.remote_close();
+        let close = match existing {
+            Some(close) => close,
+            None => {
+                let received = RemoteClose::Connection(method.clone());
+                let context = self
+                    .connection_close_observer
+                    .as_ref()
+                    .and_then(|observer| observer.received(&received, validation.is_ok()));
+                Arc::new(ReceivedClose::new(received, context))
+            }
+        };
+        let close = self.connection_status.set_remote_close(close);
+        if let Err(error) = validation {
+            let error = error.with_remote_close(Some(close));
+            if rejected_channel {
+                self.reject_connection_frame(
+                    &error,
+                    method.get_amqp_class_id(),
+                    method.get_amqp_method_id(),
+                );
+            }
+            return Err(error);
         }
-        self.on_connection_close_received(method)
+        self.on_connection_close_received(method, close)
     }
     /// Acknowledgement of a `connection.close` request; the TCP connection may now be closed.
-    pub(crate) async fn connection_close_ok(&self, error: Error) -> Result<()> {
+    pub(crate) async fn connection_close_ok(&self) -> Result<()> {
+        self.connection_close_ok_completion()?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub(crate) fn connection_close_ok_completion(&self) -> Result<crate::Completion<()>> {
+        self.before_connection_close_ok();
         let (promise, resolver) = Promise::new("connection.close-ok");
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::CloseOk(
             protocol::connection::CloseOk {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
-        self.on_connection_close_ok_sent(error);
-        promise.await
+        Ok(promise)
     }
     fn receive_connection_close_ok(&self, method: protocol::connection::CloseOk) -> Result<()> {
         self.assert_channel0(method.get_amqp_class_id(), method.get_amqp_method_id())?;
@@ -1174,7 +1444,9 @@ impl Channel {
             matches!(&reply.0, Reply::ConnectionCloseOk(..))
         }) {
             Some(Reply::ConnectionCloseOk(resolver)) => {
-                fwd_res(self.on_connection_close_ok_received(), Some(resolver))
+                let res = self.on_connection_close_ok_received();
+                resolver.complete(res.clone());
+                res
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -1206,26 +1478,27 @@ impl Channel {
     ///
     /// [`Connection::update_secret`]: crate::Connection::update_secret
     /// [`auth::TokenAuthProvider`]: crate::auth::TokenAuthProvider
-    pub(crate) async fn connection_update_secret(
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub(crate) fn connection_update_secret_completion(
         &self,
         new_secret: LongString,
         reason: ShortString,
-    ) -> Result<()> {
-        new_secret.check_sendable()?;
-        reason.check_sendable()?;
+    ) -> Result<crate::Completion<()>> {
         let (promise, resolver) = Promise::new("connection.update-secret");
         let reply = Reply::ConnectionUpdateSecretOk(resolver.clone());
         let method = AMQPClass::Connection(protocol::connection::AMQPMethod::UpdateSecret(
             protocol::connection::UpdateSecret { new_secret, reason },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_connection_update_secret_ok(
         &self,
@@ -1238,8 +1511,11 @@ impl Channel {
 
         match self.frames.find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::ConnectionUpdateSecretOk(..))){
       Some(Reply::ConnectionUpdateSecretOk(resolver)) => {
-        fwd_res(Ok(()), Some(resolver))
-      },
+        let res =        Ok(())
+;
+        resolver.complete(res.clone());
+        res
+},
       unexpected => {
         self.handle_invalid_contents(format!("unexpected connection update-secret-ok received on channel {}, was awaiting for {:?}", self.id, unexpected), method.get_amqp_class_id(), method.get_amqp_method_id())
       },
@@ -1247,6 +1523,15 @@ impl Channel {
     }
     /// Open a new channel on the connection, identified by its channel number.
     pub(crate) async fn channel_open(&self, channel: Channel) -> Result<Channel> {
+        self.channel_open_completion(channel)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub(crate) fn channel_open_completion(
+        &self,
+        channel: Channel,
+    ) -> Result<crate::Completion<Channel>> {
         if !self.status.initializing() {
             return Err(self.status.state_error("channel.open"));
         }
@@ -1257,13 +1542,14 @@ impl Channel {
             protocol::channel::Open {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_channel_open_ok(&self, method: protocol::channel::OpenOk) -> Result<()> {
         if !self.status.initializing() {
@@ -1273,10 +1559,9 @@ impl Channel {
         match self.frames.find_expected_reply(self.id, |reply| {
             matches!(&reply.0, Reply::ChannelOpenOk(..))
         }) {
-            Some(Reply::ChannelOpenOk(resolver, channel)) => fwd_res(
-                self.on_channel_open_ok_received(method, resolver, channel),
-                None,
-            ),
+            Some(Reply::ChannelOpenOk(resolver, channel)) => {
+                self.on_channel_open_ok_received(method, resolver, channel)
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected channel open-ok received on channel {}, was awaiting for {:?}",
@@ -1298,6 +1583,15 @@ impl Channel {
     /// the publisher side; prefer [`Channel::basic_qos`] for consumer-side
     /// throttling.
     pub async fn channel_flow(&self, options: ChannelFlowOptions) -> Result<Boolean> {
+        self.channel_flow_completion(options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn channel_flow_completion(
+        &self,
+        options: ChannelFlowOptions,
+    ) -> Result<crate::Completion<Boolean>> {
         if !self.status.connected() {
             return Err(self.status.state_error("channel.flow"));
         }
@@ -1309,13 +1603,14 @@ impl Channel {
             protocol::channel::Flow { active },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_channel_flow(&self, method: protocol::channel::Flow) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1325,6 +1620,15 @@ impl Channel {
     }
     /// Server confirmation of the current message flow state on the channel.
     async fn channel_flow_ok(&self, options: ChannelFlowOkOptions) -> Result<()> {
+        self.channel_flow_ok_completion(options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn channel_flow_ok_completion(
+        &self,
+        options: ChannelFlowOkOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("channel.flow-ok"));
         }
@@ -1335,8 +1639,9 @@ impl Channel {
             protocol::channel::FlowOk { active },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
-        promise.await
+        Ok(promise)
     }
     fn receive_channel_flow_ok(&self, method: protocol::channel::FlowOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1347,7 +1652,7 @@ impl Channel {
             matches!(&reply.0, Reply::ChannelFlowOk(..))
         }) {
             Some(Reply::ChannelFlowOk(resolver)) => {
-                fwd_res(self.on_channel_flow_ok_received(method, resolver), None)
+                self.on_channel_flow_ok_received(method, resolver)
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -1372,14 +1677,23 @@ impl Channel {
         class_id: ShortUInt,
         method_id: ShortUInt,
     ) -> Result<()> {
+        self.do_channel_close_completion(reply_code, reply_text, class_id, method_id)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn do_channel_close_completion(
+        &self,
+        reply_code: ShortUInt,
+        reply_text: ShortString,
+        class_id: ShortUInt,
+        method_id: ShortUInt,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("channel.close"));
         }
 
-        reply_code.check_sendable()?;
-        reply_text.check_sendable()?;
-        class_id.check_sendable()?;
-        method_id.check_sendable()?;
         self.before_channel_close();
         let (promise, resolver) = Promise::new("channel.close");
         let reply = Reply::ChannelCloseOk(resolver.clone());
@@ -1392,22 +1706,58 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_channel_close(&self, method: protocol::channel::Close) -> Result<()> {
-        if !self.status.can_receive_messages() {
-            return Err(self.status.state_error("channel.close"));
+        let validation = if self.status.can_receive_messages() {
+            Ok(())
+        } else {
+            Err(self.status.state_error("channel.close"))
+        };
+        let existing = self.status.remote_close();
+        let close = match existing {
+            Some(close) => close,
+            None => {
+                let received = RemoteClose::Channel(method.clone());
+                let dispatch = if validation.is_ok() && AMQPError::try_from(method.clone()).is_ok()
+                {
+                    self.frames
+                        .matching_dispatch(self.id, method.class_id, method.method_id)
+                } else {
+                    None
+                };
+                let context = self.remote_close_observer.as_ref().and_then(|observer| {
+                    observer.received_with_dispatch(
+                        &received,
+                        validation.is_ok(),
+                        dispatch.as_ref(),
+                    )
+                });
+                Arc::new(ReceivedClose::new(received, context))
+            }
+        };
+        let close = self.status.set_remote_close(close);
+        if let Err(error) = validation {
+            let error = error.with_remote_close(Some(close));
+            return Err(error);
         }
-        self.on_channel_close_received(method)
+        self.on_channel_close_received(method, close)
     }
     /// Acknowledgement of a `channel.close` request; the channel is now closed.
     async fn channel_close_ok(&self, error: Option<Error>) -> Result<()> {
+        self.channel_close_ok_completion(error)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn channel_close_ok_completion(&self, error: Option<Error>) -> Result<crate::Completion<()>> {
         if !self.status.closing() {
             return Err(self.status.state_error("channel.close-ok"));
         }
@@ -1417,9 +1767,10 @@ impl Channel {
             protocol::channel::CloseOk {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
         self.on_channel_close_ok_sent(error);
-        promise.await
+        Ok(promise)
     }
     fn receive_channel_close_ok(&self, method: protocol::channel::CloseOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1428,7 +1779,9 @@ impl Channel {
 
         match self.next_expected_close_ok_reply() {
             Some(Reply::ChannelCloseOk(resolver)) => {
-                fwd_res(self.on_channel_close_ok_received(), Some(resolver))
+                let res = self.on_channel_close_ok_received();
+                resolver.complete(res.clone());
+                res
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -1450,11 +1803,20 @@ impl Channel {
         realm: ShortString,
         options: AccessRequestOptions,
     ) -> Result<()> {
+        self.access_request_completion(realm, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn access_request_completion(
+        &self,
+        realm: ShortString,
+        options: AccessRequestOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("access.request"));
         }
 
-        realm.check_sendable()?;
         let AccessRequestOptions {
             exclusive,
             passive,
@@ -1475,13 +1837,14 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_access_request_ok(&self, method: protocol::access::RequestOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1492,7 +1855,9 @@ impl Channel {
             matches!(&reply.0, Reply::AccessRequestOk(..))
         }) {
             Some(Reply::AccessRequestOk(resolver)) => {
-                fwd_res(self.on_access_request_ok_received(method), Some(resolver))
+                let res = self.on_access_request_ok_received(method);
+                resolver.complete(res.clone());
+                res
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -1518,13 +1883,24 @@ impl Channel {
         arguments: FieldTable,
         exchange_kind: ExchangeKind,
     ) -> Result<()> {
+        self.do_exchange_declare_completion(exchange, kind, options, arguments, exchange_kind)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    fn do_exchange_declare_completion(
+        &self,
+        exchange: ShortString,
+        kind: ShortString,
+        options: ExchangeDeclareOptions,
+        arguments: FieldTable,
+        exchange_kind: ExchangeKind,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("exchange.declare"));
         }
 
-        exchange.check_sendable()?;
-        kind.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let ExchangeDeclareOptions {
             passive,
@@ -1555,6 +1931,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1564,7 +1941,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_exchange_declare_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_exchange_declare_ok(&self, method: protocol::exchange::DeclareOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1580,15 +1957,12 @@ impl Channel {
                 exchange_kind,
                 options,
                 creation_arguments,
-            )) => fwd_res(
-                self.on_exchange_declare_ok_received(
-                    resolver,
-                    exchange,
-                    exchange_kind,
-                    options,
-                    creation_arguments,
-                ),
-                None,
+            )) => self.on_exchange_declare_ok_received(
+                resolver,
+                exchange,
+                exchange_kind,
+                options,
+                creation_arguments,
             ),
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -1606,11 +1980,20 @@ impl Channel {
         exchange: ShortString,
         options: ExchangeDeleteOptions,
     ) -> Result<()> {
+        self.exchange_delete_completion(exchange, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn exchange_delete_completion(
+        &self,
+        exchange: ShortString,
+        options: ExchangeDeleteOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("exchange.delete"));
         }
 
-        exchange.check_sendable()?;
         let ExchangeDeleteOptions { if_unused, nowait } = options;
         let (promise, resolver) = Promise::new("exchange.delete");
         let reply = Reply::ExchangeDeleteOk(resolver.clone(), exchange.clone());
@@ -1623,6 +2006,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1632,7 +2016,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_exchange_delete_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_exchange_delete_ok(&self, method: protocol::exchange::DeleteOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1642,10 +2026,11 @@ impl Channel {
         match self.frames.find_expected_reply(self.id, |reply| {
             matches!(&reply.0, Reply::ExchangeDeleteOk(..))
         }) {
-            Some(Reply::ExchangeDeleteOk(resolver, exchange)) => fwd_res(
-                self.on_exchange_delete_ok_received(exchange),
-                Some(resolver),
-            ),
+            Some(Reply::ExchangeDeleteOk(resolver, exchange)) => {
+                let res = self.on_exchange_delete_ok_received(exchange);
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected exchange delete-ok received on channel {}, was awaiting for {:?}",
@@ -1671,14 +2056,24 @@ impl Channel {
         options: ExchangeBindOptions,
         arguments: FieldTable,
     ) -> Result<()> {
+        self.exchange_bind_completion(destination, source, routing_key, options, arguments)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn exchange_bind_completion(
+        &self,
+        destination: ShortString,
+        source: ShortString,
+        routing_key: ShortString,
+        options: ExchangeBindOptions,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("exchange.bind"));
         }
 
-        destination.check_sendable()?;
-        source.check_sendable()?;
-        routing_key.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let ExchangeBindOptions { nowait } = options;
         let (promise, resolver) = Promise::new("exchange.bind");
@@ -1700,6 +2095,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1709,7 +2105,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_exchange_bind_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_exchange_bind_ok(&self, method: protocol::exchange::BindOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1725,15 +2121,16 @@ impl Channel {
                 source,
                 routing_key,
                 creation_arguments,
-            )) => fwd_res(
-                self.on_exchange_bind_ok_received(
+            )) => {
+                let res = self.on_exchange_bind_ok_received(
                     destination,
                     source,
                     routing_key,
                     creation_arguments,
-                ),
-                Some(resolver),
-            ),
+                );
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected exchange bind-ok received on channel {}, was awaiting for {:?}",
@@ -1757,14 +2154,24 @@ impl Channel {
         options: ExchangeUnbindOptions,
         arguments: FieldTable,
     ) -> Result<()> {
+        self.exchange_unbind_completion(destination, source, routing_key, options, arguments)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn exchange_unbind_completion(
+        &self,
+        destination: ShortString,
+        source: ShortString,
+        routing_key: ShortString,
+        options: ExchangeUnbindOptions,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("exchange.unbind"));
         }
 
-        destination.check_sendable()?;
-        source.check_sendable()?;
-        routing_key.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let ExchangeUnbindOptions { nowait } = options;
         let (promise, resolver) = Promise::new("exchange.unbind");
@@ -1786,6 +2193,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1795,7 +2203,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_exchange_unbind_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_exchange_unbind_ok(&self, method: protocol::exchange::UnbindOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1811,15 +2219,16 @@ impl Channel {
                 source,
                 routing_key,
                 creation_arguments,
-            )) => fwd_res(
-                self.on_exchange_unbind_ok_received(
+            )) => {
+                let res = self.on_exchange_unbind_ok_received(
                     destination,
                     source,
                     routing_key,
                     creation_arguments,
-                ),
-                Some(resolver),
-            ),
+                );
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected exchange unbind-ok received on channel {}, was awaiting for {:?}",
@@ -1848,12 +2257,22 @@ impl Channel {
         options: QueueDeclareOptions,
         arguments: FieldTable,
     ) -> Result<Queue> {
+        self.queue_declare_completion(queue, options, arguments)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn queue_declare_completion(
+        &self,
+        queue: ShortString,
+        options: QueueDeclareOptions,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<Queue>> {
         if !self.status.connected() {
             return Err(self.status.state_error("queue.declare"));
         }
 
-        queue.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let QueueDeclareOptions {
             passive,
@@ -1880,6 +2299,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1889,7 +2309,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_queue_declare_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_queue_declare_ok(&self, method: protocol::queue::DeclareOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1899,10 +2319,9 @@ impl Channel {
         match self.frames.find_expected_reply(self.id, |reply| {
             matches!(&reply.0, Reply::QueueDeclareOk(..))
         }) {
-            Some(Reply::QueueDeclareOk(resolver, options, creation_arguments)) => fwd_res(
-                self.on_queue_declare_ok_received(method, resolver, options, creation_arguments),
-                None,
-            ),
+            Some(Reply::QueueDeclareOk(resolver, options, creation_arguments)) => {
+                self.on_queue_declare_ok_received(method, resolver, options, creation_arguments)
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected queue declare-ok received on channel {}, was awaiting for {:?}",
@@ -1928,14 +2347,24 @@ impl Channel {
         options: QueueBindOptions,
         arguments: FieldTable,
     ) -> Result<()> {
+        self.queue_bind_completion(queue, exchange, routing_key, options, arguments)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn queue_bind_completion(
+        &self,
+        queue: ShortString,
+        exchange: ShortString,
+        routing_key: ShortString,
+        options: QueueBindOptions,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("queue.bind"));
         }
 
-        queue.check_sendable()?;
-        exchange.check_sendable()?;
-        routing_key.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let QueueBindOptions { nowait } = options;
         let (promise, resolver) = Promise::new("queue.bind");
@@ -1955,6 +2384,7 @@ impl Channel {
             arguments,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -1964,7 +2394,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_queue_bind_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_queue_bind_ok(&self, method: protocol::queue::BindOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -1981,10 +2411,16 @@ impl Channel {
                 exchange,
                 routing_key,
                 creation_arguments,
-            )) => fwd_res(
-                self.on_queue_bind_ok_received(queue, exchange, routing_key, creation_arguments),
-                Some(resolver),
-            ),
+            )) => {
+                let res = self.on_queue_bind_ok_received(
+                    queue,
+                    exchange,
+                    routing_key,
+                    creation_arguments,
+                );
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected queue bind-ok received on channel {}, was awaiting for {:?}",
@@ -2004,11 +2440,20 @@ impl Channel {
         queue: ShortString,
         options: QueuePurgeOptions,
     ) -> Result<MessageCount> {
+        self.queue_purge_completion(queue, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn queue_purge_completion(
+        &self,
+        queue: ShortString,
+        options: QueuePurgeOptions,
+    ) -> Result<crate::Completion<MessageCount>> {
         if !self.status.connected() {
             return Err(self.status.state_error("queue.purge"));
         }
 
-        queue.check_sendable()?;
         let QueuePurgeOptions { nowait } = options;
         let (promise, resolver) = Promise::new("queue.purge");
         let reply = Reply::QueuePurgeOk(resolver.clone());
@@ -2017,13 +2462,14 @@ impl Channel {
             nowait,
         }));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_queue_purge_ok(&self, method: protocol::queue::PurgeOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2035,7 +2481,7 @@ impl Channel {
             .find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::QueuePurgeOk(..)))
         {
             Some(Reply::QueuePurgeOk(resolver)) => {
-                fwd_res(self.on_queue_purge_ok_received(method, resolver), None)
+                self.on_queue_purge_ok_received(method, resolver)
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -2059,11 +2505,20 @@ impl Channel {
         queue: ShortString,
         options: QueueDeleteOptions,
     ) -> Result<MessageCount> {
+        self.queue_delete_completion(queue, options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn queue_delete_completion(
+        &self,
+        queue: ShortString,
+        options: QueueDeleteOptions,
+    ) -> Result<crate::Completion<MessageCount>> {
         if !self.status.connected() {
             return Err(self.status.state_error("queue.delete"));
         }
 
-        queue.check_sendable()?;
         let QueueDeleteOptions {
             if_unused,
             if_empty,
@@ -2083,6 +2538,7 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
@@ -2092,7 +2548,7 @@ impl Channel {
         if let Some(nowait_reply) = nowait_reply {
             self.receive_queue_delete_ok(nowait_reply)?;
         }
-        promise.await
+        Ok(promise)
     }
     fn receive_queue_delete_ok(&self, method: protocol::queue::DeleteOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2102,10 +2558,9 @@ impl Channel {
         match self.frames.find_expected_reply(self.id, |reply| {
             matches!(&reply.0, Reply::QueueDeleteOk(..))
         }) {
-            Some(Reply::QueueDeleteOk(resolver, queue)) => fwd_res(
-                self.on_queue_delete_ok_received(method, resolver, queue),
-                None,
-            ),
+            Some(Reply::QueueDeleteOk(resolver, queue)) => {
+                self.on_queue_delete_ok_received(method, resolver, queue)
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected queue delete-ok received on channel {}, was awaiting for {:?}",
@@ -2128,14 +2583,23 @@ impl Channel {
         routing_key: ShortString,
         arguments: FieldTable,
     ) -> Result<()> {
+        self.queue_unbind_completion(queue, exchange, routing_key, arguments)?
+            .await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn queue_unbind_completion(
+        &self,
+        queue: ShortString,
+        exchange: ShortString,
+        routing_key: ShortString,
+        arguments: FieldTable,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("queue.unbind"));
         }
 
-        queue.check_sendable()?;
-        exchange.check_sendable()?;
-        routing_key.check_sendable()?;
-        arguments.check_sendable()?;
         let creation_arguments = arguments.clone();
         let (promise, resolver) = Promise::new("queue.unbind");
         let reply = Reply::QueueUnbindOk(
@@ -2154,13 +2618,14 @@ impl Channel {
             },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_queue_unbind_ok(&self, method: protocol::queue::UnbindOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2176,10 +2641,16 @@ impl Channel {
                 exchange,
                 routing_key,
                 creation_arguments,
-            )) => fwd_res(
-                self.on_queue_unbind_ok_received(queue, exchange, routing_key, creation_arguments),
-                Some(resolver),
-            ),
+            )) => {
+                let res = self.on_queue_unbind_ok_received(
+                    queue,
+                    exchange,
+                    routing_key,
+                    creation_arguments,
+                );
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected queue unbind-ok received on channel {}, was awaiting for {:?}",
@@ -2197,6 +2668,12 @@ impl Channel {
     /// with [`Channel::tx_rollback`]. Transactions significantly reduce throughput;
     /// prefer publisher confirms ([`Channel::confirm_select`]) when possible.
     pub async fn tx_select(&self) -> Result<()> {
+        self.tx_select_completion()?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn tx_select_completion(&self) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("tx.select"));
         }
@@ -2205,13 +2682,14 @@ impl Channel {
         let reply = Reply::TxSelectOk(resolver.clone());
         let method = AMQPClass::Tx(protocol::tx::AMQPMethod::Select(protocol::tx::Select {}));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_tx_select_ok(&self, method: protocol::tx::SelectOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2222,7 +2700,11 @@ impl Channel {
             .frames
             .find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::TxSelectOk(..)))
         {
-            Some(Reply::TxSelectOk(resolver)) => fwd_res(Ok(()), Some(resolver)),
+            Some(Reply::TxSelectOk(resolver)) => {
+                let res = Ok(());
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected tx select-ok received on channel {}, was awaiting for {:?}",
@@ -2240,6 +2722,12 @@ impl Channel {
     /// [`Channel::tx_rollback`] are made permanent. Requires transaction mode to
     /// be enabled first via [`Channel::tx_select`].
     pub async fn tx_commit(&self) -> Result<()> {
+        self.tx_commit_completion()?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn tx_commit_completion(&self) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("tx.commit"));
         }
@@ -2248,13 +2736,14 @@ impl Channel {
         let reply = Reply::TxCommitOk(resolver.clone());
         let method = AMQPClass::Tx(protocol::tx::AMQPMethod::Commit(protocol::tx::Commit {}));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_tx_commit_ok(&self, method: protocol::tx::CommitOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2265,7 +2754,11 @@ impl Channel {
             .frames
             .find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::TxCommitOk(..)))
         {
-            Some(Reply::TxCommitOk(resolver)) => fwd_res(Ok(()), Some(resolver)),
+            Some(Reply::TxCommitOk(resolver)) => {
+                let res = Ok(());
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected tx commit-ok received on channel {}, was awaiting for {:?}",
@@ -2283,6 +2776,12 @@ impl Channel {
     /// [`Channel::tx_rollback`]. Requires transaction mode to be enabled first
     /// via [`Channel::tx_select`].
     pub async fn tx_rollback(&self) -> Result<()> {
+        self.tx_rollback_completion()?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn tx_rollback_completion(&self) -> Result<crate::Completion<()>> {
         if !self.status.connected() {
             return Err(self.status.state_error("tx.rollback"));
         }
@@ -2293,13 +2792,14 @@ impl Channel {
             protocol::tx::Rollback {},
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_tx_rollback_ok(&self, method: protocol::tx::RollbackOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2310,7 +2810,11 @@ impl Channel {
             .frames
             .find_expected_reply(self.id, |reply| matches!(&reply.0, Reply::TxRollbackOk(..)))
         {
-            Some(Reply::TxRollbackOk(resolver)) => fwd_res(Ok(()), Some(resolver)),
+            Some(Reply::TxRollbackOk(resolver)) => {
+                let res = Ok(());
+                resolver.complete(res.clone());
+                res
+            }
             unexpected => self.handle_invalid_contents(
                 format!(
                     "unexpected tx rollback-ok received on channel {}, was awaiting for {:?}",
@@ -2332,6 +2836,15 @@ impl Channel {
     /// mutually exclusive. Use [`Channel::wait_for_confirms`] to drain all
     /// outstanding confirms at once.
     pub async fn confirm_select(&self, options: ConfirmSelectOptions) -> Result<()> {
+        self.confirm_select_completion(options)?.await
+    }
+
+    /// Admit this operation and return its native completion receiver.
+    /// Install a sink before handing the receiver to a bounded waiter.
+    pub fn confirm_select_completion(
+        &self,
+        options: ConfirmSelectOptions,
+    ) -> Result<crate::Completion<()>> {
         if !self.status.connected_or_recovering() {
             return Err(self.status.state_error("confirm.select"));
         }
@@ -2343,13 +2856,14 @@ impl Channel {
             protocol::confirm::Select { nowait },
         ));
 
+        self.admit_frames(&method)?;
         self.send_method_frame(
             method,
             Box::new(resolver.clone()),
             Some(ExpectedReply(reply, Box::new(resolver))),
             None,
         );
-        promise.await
+        Ok(promise)
     }
     fn receive_confirm_select_ok(&self, method: protocol::confirm::SelectOk) -> Result<()> {
         if !self.status.can_receive_messages() {
@@ -2360,7 +2874,9 @@ impl Channel {
             matches!(&reply.0, Reply::ConfirmSelectOk(..))
         }) {
             Some(Reply::ConfirmSelectOk(resolver)) => {
-                fwd_res(self.on_confirm_select_ok_received(), Some(resolver))
+                let res = self.on_confirm_select_ok_received();
+                resolver.complete(res.clone());
+                res
             }
             unexpected => self.handle_invalid_contents(
                 format!(
@@ -2372,11 +2888,4 @@ impl Channel {
             ),
         }
     }
-}
-
-fn fwd_res(res: Result<()>, resolver: Option<PromiseResolver<()>>) -> Result<()> {
-    if let Some(resolver) = resolver {
-        resolver.complete(res.clone());
-    }
-    res
 }

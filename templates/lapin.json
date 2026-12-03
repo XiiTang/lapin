@@ -10,11 +10,10 @@
     },
     "start-ok": {
       "metadata": {
-        "connection_step": true,
         "extra_args": [
           {
             "name": "conn_resolver",
-            "type": "PromiseResolver<Connection>"
+            "type": "HandshakeResolver"
           },
           {
             "name": "connection",
@@ -24,7 +23,8 @@
             "name": "auth_provider",
             "type": "Arc<dyn AuthProvider>"
           }
-        ]
+        ],
+	"connection_step": "StartOk(conn_resolver, connection, auth_provider)"
       }
     },
     "secure": {
@@ -34,11 +34,10 @@
     },
     "secure-ok": {
       "metadata": {
-        "connection_step": true,
         "extra_args": [
           {
             "name": "conn_resolver",
-            "type": "PromiseResolver<Connection>"
+            "type": "HandshakeResolver"
           },
           {
             "name": "connection",
@@ -48,7 +47,8 @@
             "name": "auth_provider",
             "type": "Arc<dyn AuthProvider>"
           }
-        ]
+        ],
+	"connection_step": "SecureOk(conn_resolver, connection, auth_provider)"
       }
     },
     "tune": {
@@ -59,36 +59,31 @@
     "open": {
       "metadata": {
         "internal": true,
-        "connection_step": true,
         "state": [
           {
             "name": "connection",
-            "type": "Connection"
+            "type": "Box<Connection>"
           },
           {
             "name": "conn_resolver",
-            "type": "PromiseResolver<Connection>"
+            "type": "HandshakeResolver"
           }
         ],
         "extra_args": [
           {
-            "name": "conn_resolver",
-            "type": "PromiseResolver<Connection>"
+            "name": "connection",
+            "type": "Box<Connection>"
           },
           {
-            "name": "connection",
-            "type": "Connection"
+            "name": "conn_resolver",
+            "type": "HandshakeResolver"
           }
         ]
       }
     },
-    "open-ok": {
-      "metadata": {
-        "connection_step": "Open(conn_resolver, connection)"
-      }
-    },
     "close": {
       "metadata": {
+        "remote_close": "Connection",
         "internal": true
       }
     },
@@ -96,15 +91,7 @@
       "metadata": {
         "internal": true,
         "received_hook": true,
-        "extra_args": [
-          {
-            "name": "error",
-            "type": "Error"
-          }
-        ],
-        "end_hook": {
-          "params": ["error"]
-        }
+        "start_hook": true
       }
     },
     "blocked": {
@@ -119,7 +106,8 @@
     },
     "update-secret": {
       "metadata": {
-        "internal": true
+        "internal": true,
+        "completion_only": true
       }
     }
   },
@@ -152,6 +140,7 @@
     },
     "close": {
       "metadata": {
+        "remote_close": "Channel",
         "require_wrapper": true,
         "start_hook": true
       }
@@ -476,23 +465,6 @@
     }
   },
   "basic": {
-    "ack": {
-      "metadata": {
-        "end_hook": {
-          "params": ["multiple", "delivery_tag"]
-        }
-      }
-    },
-    "cancel": {
-      "metadata": {
-        "start_hook": {
-          "params": ["consumer_tag.as_str()"]
-        },
-        "nowait_hook": {
-          "fields": ["consumer_tag"]
-        }
-      }
-    },
     "consume": {
       "metadata": {
         "require_wrapper": true,
@@ -530,13 +502,64 @@
           {
             "name": "original",
             "type": "Option<Consumer>"
+          },
+          {
+            "name": "slot",
+            "type": "crate::limits::ConsumerSlot"
           }
         ],
+        "admission_hook": "let slot = self.configuration.consumer_slots.acquire()?;",
         "confirmation": {
           "type": "Consumer"
         },
         "nowait_hook": {
           "fields": ["consumer_tag"]
+        }
+      }
+    },
+    "cancel": {
+      "metadata": {
+        "require_wrapper": true,
+        "completion_only": true,
+        "extra_args": [{ "name": "target", "type": "Option<Consumer>" }],
+        "init_clones": [{ "from": "consumer_tag", "to": "requested_tag" }],
+        "state": [
+          { "name": "requested_tag", "type": "ShortString", "clone": true },
+          { "name": "target", "type": "Option<Consumer>", "clone": true }
+        ],
+        "nowait_hook": {
+          "fields": ["consumer_tag"],
+          "exact_cancel": true
+        }
+      }
+    },
+    "cancel-ok": {
+      "metadata": {
+        "state": [
+          { "name": "requested_tag", "type": "ShortString" },
+          { "name": "target", "type": "Option<Consumer>" }
+        ]
+      }
+    },
+    "publish": {
+      "metadata": {
+        "split_completion": true,
+        "carry_headers": true,
+        "extra_args": [
+          {
+            "name": "payload",
+            "type": "&[u8]"
+          },
+          {
+            "name": "properties",
+            "type": "BasicProperties"
+          }
+        ],
+        "confirmation": {
+          "type": "PublisherConfirm"
+        },
+        "start_hook": {
+            "returns": true
         }
       }
     },
@@ -555,49 +578,10 @@
         }
       }
     },
-    "nack": {
+    "ack": {
       "metadata": {
         "end_hook": {
           "params": ["multiple", "delivery_tag"]
-        }
-      }
-    },
-    "publish": {
-      "metadata": {
-        "carry_headers": true,
-        "extra_args": [
-          {
-            "name": "payload",
-            "type": "&[u8]"
-          },
-          {
-            "name": "properties",
-            "type": "BasicProperties"
-          }
-        ],
-        "confirmation": {
-          "type": "PublisherConfirm"
-        }
-      }
-    },
-    "qos": {
-      "metadata": {
-        "state": [
-          {
-            "name": "prefetch_count",
-            "type": "ShortUInt"
-          },
-          {
-            "name": "global",
-            "type": "Boolean"
-          }
-        ]
-      }
-    },
-    "qos-ok": {
-      "metadata": {
-        "received_hook": {
-          "params": ["prefetch_count", "global"]
         }
       }
     },
@@ -609,6 +593,13 @@
     "recover-ok": {
       "metadata": {
         "received_hook": true
+      }
+    },
+    "nack": {
+      "metadata": {
+        "end_hook": {
+          "params": ["multiple", "delivery_tag"]
+        }
       }
     }
   },

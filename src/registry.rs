@@ -7,15 +7,31 @@ use crate::{
 };
 use std::{collections::HashMap, sync::MutexGuard};
 
-#[derive(Clone, Default)]
-pub(crate) struct Registry(SharedMutex<Inner>);
+#[derive(Clone)]
+pub(crate) struct Registry {
+    collect_topology: bool,
+    inner: SharedMutex<Inner>,
+}
 
 impl Registry {
+    pub(crate) fn new(collect_topology: bool) -> Self {
+        Self {
+            collect_topology,
+            inner: SharedMutex::default(),
+        }
+    }
+
     pub(crate) fn exchanges_topology(&self) -> Vec<ExchangeDefinition> {
+        if !self.collect_topology {
+            return Vec::new();
+        }
         self.lock_inner().exchanges.values().cloned().collect()
     }
 
     pub(crate) fn queues_topology(&self) -> Vec<QueueDefinition> {
+        if !self.collect_topology {
+            return Vec::new();
+        }
         self.lock_inner().queues.values().cloned().collect()
     }
 
@@ -26,6 +42,9 @@ impl Registry {
         options: ExchangeDeclareOptions,
         arguments: FieldTable,
     ) {
+        if !self.collect_topology {
+            return;
+        }
         let mut inner = self.lock_inner();
         if let Some(exchange) = inner.exchanges.get_mut(&name) {
             exchange.set_declared(kind, options, arguments);
@@ -48,6 +67,9 @@ impl Registry {
         routing_key: ShortString,
         arguments: FieldTable,
     ) {
+        if !self.collect_topology {
+            return;
+        }
         self.lock_inner()
             .exchanges
             .entry(destination.clone())
@@ -73,6 +95,9 @@ impl Registry {
         options: QueueDeclareOptions,
         arguments: FieldTable,
     ) {
+        if !self.collect_topology {
+            return;
+        }
         let mut inner = self.lock_inner();
         if let Some(queue) = inner.queues.get_mut(&name) {
             queue.set_declared(options, arguments);
@@ -95,6 +120,9 @@ impl Registry {
         routing_key: ShortString,
         arguments: FieldTable,
     ) {
+        if !self.collect_topology {
+            return;
+        }
         self.lock_inner()
             .queues
             .entry(destination.clone())
@@ -115,7 +143,7 @@ impl Registry {
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock()
+        self.inner.lock()
     }
 }
 
@@ -123,4 +151,107 @@ impl Registry {
 struct Inner {
     exchanges: HashMap<ShortString, ExchangeDefinition>,
     queues: HashMap<ShortString, QueueDefinition>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_empty(registry: &Registry) {
+        // Inspect storage as well as extraction: hiding retained entries is insufficient.
+        let inner = registry.lock_inner();
+        assert!(inner.exchanges.is_empty());
+        assert!(inner.queues.is_empty());
+        drop(inner);
+        assert!(registry.exchanges_topology().is_empty());
+        assert!(registry.queues_topology().is_empty());
+    }
+
+    #[test]
+    fn disabled_collection_retains_no_entries() {
+        let registry = Registry::new(false);
+        let clone = registry.clone();
+        for registry in [&registry, &clone] {
+            registry.register_exchange(
+                "declared".into(),
+                ExchangeKind::Direct,
+                ExchangeDeclareOptions::default(),
+                FieldTable::default(),
+            );
+            registry.register_queue(
+                "queue".into(),
+                QueueDeclareOptions::default(),
+                FieldTable::default(),
+            );
+            // Neither destination was declared through this registry.
+            registry.register_exchange_binding(
+                "external-exchange".into(),
+                "external-source".into(),
+                "key".into(),
+                FieldTable::default(),
+            );
+            registry.register_queue_binding(
+                "external-queue".into(),
+                "external-source".into(),
+                "key".into(),
+                FieldTable::default(),
+            );
+            assert_empty(registry);
+            registry.deregister_exchange_binding(
+                "external-exchange",
+                "external-source",
+                "key",
+                &FieldTable::default(),
+            );
+            registry.deregister_queue_binding(
+                "external-queue",
+                "external-source",
+                "key",
+                &FieldTable::default(),
+            );
+            registry.deregister_exchange("declared");
+            registry.deregister_queue("queue");
+
+            assert_empty(registry);
+        }
+    }
+
+    #[test]
+    fn enabled_collection_keeps_external_bindings_and_declarations() {
+        let registry = Registry::new(true);
+        registry.register_queue_binding(
+            "external".into(),
+            "source".into(),
+            "key".into(),
+            FieldTable::default(),
+        );
+        registry.register_queue(
+            "declared".into(),
+            QueueDeclareOptions::default(),
+            FieldTable::default(),
+        );
+        let queues = registry.queues_topology();
+        assert_eq!(queues.len(), 2);
+        let declared = queues
+            .iter()
+            .find(|q| q.name.as_str() == "declared")
+            .unwrap();
+        assert!(declared.is_declared);
+        let external = queues
+            .iter()
+            .find(|q| q.name.as_str() == "external")
+            .unwrap();
+        assert!(!external.is_declared);
+        assert_eq!(external.bindings.len(), 1);
+        registry.register_exchange_binding(
+            "external".into(),
+            "source".into(),
+            "key".into(),
+            FieldTable::default(),
+        );
+        let exchanges = registry.exchanges_topology();
+        assert_eq!(exchanges.len(), 1);
+        assert!(!exchanges[0].is_declared);
+        assert_eq!(exchanges[0].bindings.len(), 1);
+    }
 }
