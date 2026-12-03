@@ -1,5 +1,9 @@
 # Runtime-controlled transport and bounded delivery
 
+The controlled codec pin uses amq-protocol 10.9.0 with the retained
+mixed-container receive depth and credential storage policy. The supplied
+driver, parsing and connection-open regression selections exercise that edge.
+
 Upstream: https://github.com/amqp-rs/lapin, tag v4.11.0,
 base `0dc84fc1f6736817b75f7699e18ea2b08d3ed45f`.
 Boundless patches are maintained on `boundless`; original upstream history is retained.
