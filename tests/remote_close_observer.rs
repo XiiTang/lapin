@@ -85,12 +85,20 @@ fn context(error: &lapin::Error, report: &Report) {
         cloned.remote_close_context().unwrap()
     ));
 }
-async fn send(stream: &mut TcpStream, id: u16, method: AMQPClass) {
-    let bytes = gen_frame(&AMQPFrame::Method(id, method))(Vec::new().into())
+/// Encodes a peer method on any channel, including one the channel rules
+/// refuse: the codec encodes only valid frames, so the method is encoded on a
+/// channel it accepts and the header then names the requested one.
+fn method_frame(id: u16, method: AMQPClass) -> Vec<u8> {
+    let valid = if method.is_channel0_only() { 0 } else { 1 };
+    let mut bytes = gen_frame(&AMQPFrame::Method(valid, method))(Vec::new().into())
         .unwrap()
         .into_inner()
         .0;
-    stream.write_all(&bytes).await.unwrap();
+    bytes[1..3].copy_from_slice(&id.to_be_bytes());
+    bytes
+}
+async fn send(stream: &mut TcpStream, id: u16, method: AMQPClass) {
+    stream.write_all(&method_frame(id, method)).await.unwrap();
 }
 async fn read(stream: &mut TcpStream) -> AMQPFrame {
     let mut header = [0; 7];

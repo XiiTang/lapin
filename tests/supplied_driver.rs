@@ -564,11 +564,13 @@ async fn close_during_async_authentication_retains_peer_facts() {
             if route == 0 {
                 properties = properties.with_remote_close_observer(Arc::new(CloseSeen(observed)));
             }
-            let frame = AMQPFrame::Method(id, method);
-            stream
-                .bytes
-                .get_mut()
-                .extend(gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0);
+            // The codec encodes only valid frames; route 1 names channel 7
+            // for a connection method, so the header is rewritten after it.
+            let valid = if method.is_channel0_only() { 0 } else { 1 };
+            let frame = AMQPFrame::Method(valid, method);
+            let mut bytes = gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0;
+            bytes[1..3].copy_from_slice(&id.to_be_bytes());
+            stream.bytes.get_mut().extend(bytes);
             let (owner, handshake) = Connection::from_stream(
                 "amqp://invalid.invalid/%2f".parse().unwrap(),
                 Runtime::tokio_current(),
