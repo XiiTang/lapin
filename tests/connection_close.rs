@@ -1,6 +1,6 @@
 #![cfg(feature = "tokio")]
 use amq_protocol::{
-    frame::{AMQPFrame, gen_frame, parse_frame},
+    frame::{AMQPContentHeader, AMQPFrame, gen_frame, parse_frame},
     protocol::{AMQPClass, channel, connection, queue},
 };
 use async_rs::Runtime;
@@ -18,11 +18,42 @@ async fn ends<T>(future: impl Future<Output = T>) -> T {
         .await
         .expect("owned peer stalled")
 }
+/// Encodes a peer frame, including one the channel rules refuse: the codec
+/// encodes only valid frames, so the frame is encoded on a channel and class
+/// it accepts and the header then names the requested ones.
+fn encode(frame: &AMQPFrame) -> Vec<u8> {
+    let (valid, channel, class) = match frame {
+        AMQPFrame::Method(channel, method) => (
+            AMQPFrame::Method(u16::from(!method.is_channel0_only()), method.clone()),
+            *channel,
+            None,
+        ),
+        AMQPFrame::Header(channel, header) => (
+            AMQPFrame::Header(
+                1,
+                AMQPContentHeader {
+                    class_id: amq_protocol::protocol::basic::CLASS_ID,
+                    ..header.clone()
+                },
+            ),
+            *channel,
+            Some(header.class_id),
+        ),
+        AMQPFrame::Body(channel, body) => (AMQPFrame::Body(1, body.clone()), *channel, None),
+        AMQPFrame::InvalidHeartbeat(channel) => (AMQPFrame::Heartbeat, *channel, None),
+        other => (other.clone(), 0, None),
+    };
+    let mut bytes = gen_frame(&valid)(Vec::new().into()).unwrap().into_inner().0;
+    if !matches!(frame, AMQPFrame::ProtocolHeader(_) | AMQPFrame::Heartbeat) {
+        bytes[1..3].copy_from_slice(&channel.to_be_bytes());
+    }
+    if let Some(class) = class {
+        bytes[7..9].copy_from_slice(&class.to_be_bytes());
+    }
+    bytes
+}
 async fn send(stream: &mut TcpStream, id: u16, method: AMQPClass) {
-    let bytes = gen_frame(&AMQPFrame::Method(id, method))(Vec::new().into())
-        .unwrap()
-        .into_inner()
-        .0;
+    let bytes = encode(&AMQPFrame::Method(id, method));
     stream.write_all(&bytes).await.unwrap();
 }
 async fn read(stream: &mut TcpStream) -> AMQPFrame {
@@ -677,11 +708,7 @@ async fn rejected_connection_close(partial_get: bool, blocked: bool, action: Rej
                     properties: Default::default(),
                 },
             );
-            let bytes = gen_frame(&header)(Vec::new().into())
-                .unwrap()
-                .into_inner()
-                .0;
-            stream.write_all(&bytes).await.unwrap();
+            stream.write_all(&encode(&header)).await.unwrap();
         } else {
             assert!(matches!(
                 read(&mut stream).await,
@@ -949,17 +976,7 @@ async fn other_rejected_frames_write_the_requested_close_before_the_original_end
                 AMQPFrame::Method(1, AMQPClass::Queue(queue::AMQPMethod::Declare(_)))
             ));
             for frame in input {
-                let bytes = if matches!(frame, AMQPFrame::InvalidHeartbeat(_)) {
-                    let mut bytes = gen_frame(&AMQPFrame::Heartbeat)(Vec::new().into())
-                        .unwrap()
-                        .into_inner()
-                        .0;
-                    bytes[2] = 1;
-                    bytes
-                } else {
-                    gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0
-                };
-                stream.write_all(&bytes).await.unwrap();
+                stream.write_all(&encode(&frame)).await.unwrap();
             }
             let (id, close_code, close_class, close_method) = match read(&mut stream).await {
                 AMQPFrame::Method(
@@ -1021,11 +1038,10 @@ async fn a_rejected_handshake_frame_keeps_its_verdict_through_a_failed_close_wri
         let peer = tokio::spawn(async move {
             let mut stream = handshake(listener, false).await;
             peer_gate.hold.store(true, Ordering::SeqCst);
-            let bytes = gen_frame(&AMQPFrame::InvalidHeartbeat(1))(Vec::new().into())
-                .unwrap()
-                .into_inner()
-                .0;
-            stream.write_all(&bytes).await.unwrap();
+            stream
+                .write_all(&encode(&AMQPFrame::InvalidHeartbeat(1)))
+                .await
+                .unwrap();
             if !fail_write {
                 let AMQPFrame::Method(
                     0,

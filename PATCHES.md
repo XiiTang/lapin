@@ -4,9 +4,10 @@ The controlled codec pin uses amq-protocol 10.9.0 with the retained
 mixed-container receive depth and credential storage policy. The supplied
 driver, parsing and connection-open regression selections exercise that edge.
 Release 10.9.0 `gen_frame` refuses a frame that breaks the channel rules, so
-the `supplied_driver` and `remote_close_observer` fixtures encode a misrouted
-peer method on an accepted channel and then write the channel they test into
-the frame header. Receive parsing and lapin's handling are unchanged.
+the `supplied_driver`, `remote_close_observer` and `connection_close`
+fixtures encode a misrouted peer frame on an accepted channel and class and
+then write the channel and class they test into the frame. Receive parsing
+and lapin's handling are unchanged.
 
 Upstream: https://github.com/amqp-rs/lapin, tag v4.11.0,
 base `0dc84fc1f6736817b75f7699e18ea2b08d3ed45f`.
