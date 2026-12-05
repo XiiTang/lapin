@@ -9,6 +9,15 @@ fixtures encode a misrouted peer frame on an accepted channel and class and
 then write the channel and class they test into the frame. Receive parsing
 and lapin's handling are unchanged.
 
+The fork's Cargo.lock selects the same codec revision. `cargo update -p
+amq-protocol` moved only the codec closure: tcp-stream 0.34.19,
+rustls-connector 0.23.12, rustls 0.23.48, url 2.5.9 and their new
+dependencies. rustls-webpki 0.103.16 and webpki-root-certs 1.0.10 stay at the
+#312 floors below. The codec and tcp-stream require Rust 1.91 and 1.89, so
+`rust-version` is 1.91.0. The #312 section's `83c33d2` codec pin is
+historical. Regression: the locked Tokio suite on this tree, except the four
+broker-binary targets.
+
 Upstream: https://github.com/amqp-rs/lapin, tag v4.11.0,
 base `0dc84fc1f6736817b75f7699e18ea2b08d3ed45f`.
 Boundless patches are maintained on `boundless`; original upstream history is retained.

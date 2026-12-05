@@ -15,12 +15,12 @@ dependencies = [
 
 [[package]]
 name = "amq-protocol"
-version = "10.6.3"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db#83c33d2497d84653a5ce1ad0402d8d702bf940db"
+version = "10.9.0"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
 dependencies = [
- "amq-protocol-codegen 10.6.3 (git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db)",
+ "amq-protocol-codegen 10.9.0",
  "amq-protocol-tcp",
- "amq-protocol-types 10.6.3 (git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db)",
+ "amq-protocol-types 10.9.0",
  "amq-protocol-uri",
  "cookie-factory",
  "nom 8.0.0",
@@ -33,7 +33,7 @@ version = "10.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4a982983cb5206a1ae3eca15dd3687bd4569a3134d7382c024faf2d9636f54c"
 dependencies = [
- "amq-protocol-types 10.6.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "amq-protocol-types 10.6.3",
  "handlebars",
  "serde",
  "serde_json",
@@ -41,10 +41,10 @@ dependencies = [
 
 [[package]]
 name = "amq-protocol-codegen"
-version = "10.6.3"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db#83c33d2497d84653a5ce1ad0402d8d702bf940db"
+version = "10.9.0"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
 dependencies = [
- "amq-protocol-types 10.6.3 (git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db)",
+ "amq-protocol-types 10.9.0",
  "handlebars",
  "serde",
  "serde_json",
@@ -52,8 +52,8 @@ dependencies = [
 
 [[package]]
 name = "amq-protocol-tcp"
-version = "10.6.3"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db#83c33d2497d84653a5ce1ad0402d8d702bf940db"
+version = "10.9.0"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
 dependencies = [
  "amq-protocol-uri",
  "async-rs",
@@ -76,8 +76,8 @@ dependencies = [
 
 [[package]]
 name = "amq-protocol-types"
-version = "10.6.3"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db#83c33d2497d84653a5ce1ad0402d8d702bf940db"
+version = "10.9.0"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
 dependencies = [
  "cookie-factory",
  "nom 8.0.0",
@@ -88,10 +88,10 @@ dependencies = [
 
 [[package]]
 name = "amq-protocol-uri"
-version = "10.6.3"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db#83c33d2497d84653a5ce1ad0402d8d702bf940db"
+version = "10.9.0"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
 dependencies = [
- "amq-protocol-types 10.6.3 (git+https://github.com/XiiTang/amq-protocol?rev=83c33d2497d84653a5ce1ad0402d8d702bf940db)",
+ "amq-protocol-types 10.9.0",
  "percent-encoding",
  "url",
 ]
@@ -254,9 +254,9 @@ dependencies = [
 
 [[package]]
 name = "async-openssl"
-version = "0.2.10"
+version = "0.2.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fea7dd87f748bb2a21a58e846aae8b190955f13186f6afa2dc5190c84d72acfe"
+checksum = "c821d5c5787337c6e6328bc21f7564238e543bc1387cfa84b2199336ea407031"
 dependencies = [
  "futures-io",
  "openssl",
@@ -502,9 +502,9 @@ version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7b77c319abfd5219629c45c34c89ba945ed3c5e49fcde9d16b6c3885f118a730"
 dependencies = [
- "const-oid",
- "der",
- "spki",
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "spki 0.7.3",
  "x509-cert",
 ]
 
@@ -532,6 +532,12 @@ name = "const-oid"
 version = "0.9.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "cookie-factory"
@@ -670,10 +676,21 @@ version = "0.7.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
- "const-oid",
+ "const-oid 0.9.6",
  "der_derive",
  "flagset",
- "pem-rfc7468",
+ "pem-rfc7468 0.7.0",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid 0.10.3",
+ "pem-rfc7468 1.0.0",
  "zeroize",
 ]
 
@@ -870,9 +887,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -1329,7 +1346,7 @@ name = "lapin"
 version = "4.11.0"
 dependencies = [
  "amq-protocol",
- "amq-protocol-codegen 10.6.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "amq-protocol-codegen 10.6.3",
  "async-rs",
  "async-trait",
  "backon",
@@ -1607,7 +1624,7 @@ dependencies = [
  "base64",
  "cbc",
  "cms",
- "der",
+ "der 0.7.10",
  "des",
  "hex",
  "hmac",
@@ -1665,6 +1682,15 @@ name = "pem-rfc7468"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
 dependencies = [
  "base64ct",
 ]
@@ -1741,10 +1767,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "695b3df3d3cc1015f12d70235e35b6b79befc5fa7a9b95b951eab1dd07c9efc2"
 dependencies = [
  "cms",
- "const-oid",
- "der",
+ "const-oid 0.9.6",
+ "der 0.7.10",
  "digest",
- "spki",
+ "spki 0.7.3",
  "x509-cert",
  "zeroize",
 ]
@@ -1757,11 +1783,21 @@ checksum = "e847e2c91a18bfa887dd028ec33f2fe6f25db77db3619024764914affe8b69a6"
 dependencies = [
  "aes",
  "cbc",
- "der",
+ "der 0.7.10",
  "pbkdf2",
  "scrypt",
  "sha2",
- "spki",
+ "spki 0.7.3",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -1915,9 +1951,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.4"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6fe4565b9518b83ef4f91bb47ce29620ca828bd32cb7e408f0062e9930ba190"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags",
  "errno",
@@ -1928,9 +1964,9 @@ dependencies = [
 
 [[package]]
 name = "rustls"
-version = "0.23.44"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6725596c3f2c3a0aef021139e145d4eafe314a6623e4680ca83852b2c67ab2ba"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -1943,16 +1979,15 @@ dependencies = [
 
 [[package]]
 name = "rustls-connector"
-version = "0.23.8"
+version = "0.23.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1babecfcc65b139b812e74bcc7f9ec7b4e00db659fd42d99567b7e77f0c714c6"
+checksum = "304d7aa7911485ca4c16c97575bc4ca7f515da8486e17ae5c296f6d0516e5e3c"
 dependencies = [
  "futures-io",
  "futures-rustls",
  "log",
  "rustls",
  "rustls-native-certs",
- "rustls-pki-types",
  "rustls-platform-verifier",
  "rustls-webpki",
  "webpki-root-certs",
@@ -2258,7 +2293,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der 0.8.3",
 ]
 
 [[package]]
@@ -2341,9 +2386,9 @@ checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
 
 [[package]]
 name = "tcp-stream"
-version = "0.34.14"
+version = "0.34.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300d0735de48a565461c2ea14cc75b80ee5b6be3b4f5aeabe3553e4c2df8d23d"
+checksum = "cf0017b7b0584bc2633ed46bdd6f4743af6a1059e6d9e1c5cf9efef23ba39cc2"
 dependencies = [
  "async-native-tls",
  "async-openssl",
@@ -2353,6 +2398,8 @@ dependencies = [
  "native-tls",
  "openssl",
  "p12-keystore",
+ "pkcs8",
+ "rustix",
  "rustls-connector",
  "rustls-pki-types",
 ]
@@ -2562,9 +2609,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -2821,9 +2868,9 @@ version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1301e935010a701ae5f8655edc0ad17c44bad3ac5ce8c39185f75453b720ae94"
 dependencies = [
- "const-oid",
- "der",
- "spki",
+ "const-oid 0.9.6",
+ "der 0.7.10",
+ "spki 0.7.3",
 ]
 
 [[package]]
