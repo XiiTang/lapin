@@ -104,7 +104,7 @@ async fn abandoned_native_handshake_completes_to_its_owner_on_stop() {
 }
 
 #[tokio::test]
-async fn ingress_can_be_frozen_before_handshake_and_after_candidate_stop() {
+async fn immediate_stop_aborts_the_handshake_once_and_releases_the_transport() {
     let (stream, dropped, _) = probe(Mode::Write);
     let (owner, handshake) = Connection::from_stream_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
@@ -117,10 +117,7 @@ async fn ingress_can_be_frozen_before_handshake_and_after_candidate_stop() {
     drop(handshake.with_sink(move |result| {
         let _ = send.send(result);
     }));
-    let frozen = owner.freeze_ingress();
-    assert!(frozen.is_empty());
     owner.stop();
-    assert_eq!(owner.freeze_ingress(), frozen);
     until(|| owner.is_finished()).await;
     tokio::task::spawn_blocking(move || owner.join())
         .await

@@ -673,66 +673,22 @@ belong to this phase-0 patch; W14c consumes the confirm handoff.
 The complete suite passes 40 unit tests, 17 integration tests and 7 doctests
 (exit 0); Clippy, both formatting checks and code generation pass (exit 0).
 
-## Freeze physical ingress with final channel delivery tags (plan W7d, fork part)
+## Retire the unused delivery tag snapshot
 
-Rule 23 needs a final old-generation high-water mark before replacement data is
-admitted. At W4d revision `02ed755`, `src/channels.rs:187-239` dispatched methods,
-headers and bodies without a fence. A caller could neither stop that admission
-atomically nor account for tags already retained in native consumer/get buffers.
+Boundless never requested a snapshot. Remove the API and its dispatch and
+creation mutex from a5ac522. As in upstream v4.11.0 at 0dc84fc1, creation
+uses the channel map write lock and frames go directly to dispatch. The
+shutdown guard still protects rejection, selected errors and peer Close
+publication. Stop and join still belong to the supplied driver. This adds
+no retry, settlement or recovery, and leaves cancellation with that owner.
 
-`ConnectionDriver::freeze_ingress() -> BTreeMap<ChannelId, DeliveryTag>` is an
-irreversible native frame fence. `Channels::handle_frame`, the I/O loop's one
-dispatch entry point, holds the same private mutex as freeze through dispatch,
-content assembly and receiver completion. Each Basic.Deliver and Basic.GetOk
-updates its channel's maximum before dispatch, including no_ack, buffered and
-partial messages. Publisher-confirm tags do not enter this map. Entries survive
-native channel removal and candidate failure. A channel absent from the map has
-mark zero; repeated freezes return the same values, without offset arithmetic.
-Creating a new native channel lifetime on a reused id resets that id's mark
-under the same fence before its first delivery. This prevents an ended
-channel's tag 13 from inflating a replacement's actual high-water tag 1; a
-regression reproduces that wrong snapshot before the reset. Creation after
-freeze cannot change the retirement snapshot. Automatic recovery is disabled
-by the embedding caller when the owner represents one physical generation.
-
-Complete results already accepted remain takeable from their consumer queues and
-get receivers with the original generation, tag, body and reservation. Later
-frames are not dispatched, so a partial body cannot become a complete delivery
-after the fence. Freeze itself sends no settlement/close and ends no feed. The
-retirement owner takes the snapshot, stops and joins the driver, then admits
-replacement data; it can also freeze an already stopped/failed candidate.
-Stop/error and resolver-drop completion still use W4d's completion checkpoint.
-Checked cumulative offsets and captured settlement belong to Boundless W7d;
-structured close remains W5d's separate patch.
-
-Source precedent inspected before implementation: RabbitMQ Java client's
-[ConsumerDispatcher.quiesce](https://github.com/rabbitmq/rabbitmq-java-client/blob/main/src/main/java/com/rabbitmq/client/impl/ConsumerDispatcher.java)
-separates new work admission from queued work, and
-[RecoveryAwareChannelN](https://github.com/rabbitmq/rabbitmq-java-client/blob/main/src/main/java/com/rabbitmq/client/impl/recovery/RecoveryAwareChannelN.java)
-keeps the maximum seen delivery tag separately from the active offset. This
-patch uses lapin's existing frame dispatcher, includes get tags, and leaves
-logical offsets and recovery policy to its caller.
-
-Regressions exercise the actual dispatcher with two consumers and get on one
-channel, a second independent channel, no_ack, unpolled complete bodies and
-GetOk, distinct confirm tags, a pending late GetOk, partial bodies, a failed
-candidate, removed/reused native channels and u64::MAX. A blocking test waker establishes an
-in-flight handoff; the test observes the dispatch mutex held and joins freeze
-before checking its snapshot and later-delivery refusal, without a scheduling
-sleep. The supplied-driver test freezes before handshake and after stop, then
-checks the original aborted-handshake error and transport destruction.
-
-The before test uses unchanged production code at `02ed755` and a test-only
-no-op stand-in for the not-yet-existing freeze API. Its assertion checks that a
-complete post-fence delivery cannot reach the consumer; the final tests use
-the real hook, with no stand-in.
-On macOS arm64 that before test fails the post-freeze delivery assertion
-(exit 101). With this patch all six dispatcher tests pass. The complete Tokio
-suite against owned RabbitMQ 4.3.5 passes 46 unit tests, 18 integration tests
-(including the public supplied-driver freeze test) and 7 doctests (exit 0).
-`cargo clippy --locked --no-default-features --features tokio --all-targets --
--D warnings`, `cargo fmt --all -- --check` and the generated-source rustfmt
-check also pass (exit 0).
+The Tokio ingress tests exercise the retained dispatch paths. In particular,
+`reusing_a_channel_number_keeps_each_consumers_queued_delivery` holds a
+delivery across removal and reuse of the sole channel number, then reads
+both consumers' original bodies and tags. The other cases cover incomplete
+and completed Get and consumer results on error and delivery after removal.
+The supplied-driver immediate-stop test checks one handshake failure and
+transport release after join.
 
 ## Retire automatic QoS snapshots and replay (owner audit, Rule 23/W7d)
 
@@ -802,7 +758,7 @@ binding deduplication. Registry's collection gate and private storage remain.
 Kept from the mixed patch: Rules 10/11/19 delivery/frame reservations and their
 release ownership, bounded event/RPC queues, erasure, generation admission and
 explicit close ownership. All later promise, partial-get and close corrections,
-and W4d completion/W7d freeze, remain. Native recovery configuration and
+and W4d completion remain. Native recovery configuration and
 `Channel::start_recovery` now match upstream v4.11.0, apart from preserved
 correctness patches and Registry's optional collection gate.
 
@@ -823,7 +779,7 @@ Regression evidence on macOS arm64, through `build-slot`:
   with the retained queue/tag and replacement generation (exit 0).
 - Complete Tokio fork suite (76 tests), strict all-target Clippy and normal plus
   generated-source format checks pass (exit 0). The retained QueueDeclareOk/
-  ConsumeOk, reservation, queue-bound, completion, partial-get and freeze
+  ConsumeOk, reservation, queue-bound, completion and partial-get
   regressions are included. No new fork API is added.
 
 ## Retain complete peer Close facts on existing errors (plan W5d, Rule 18)
@@ -1001,9 +957,8 @@ shutdown effects. The immutable ReceivedClose envelope carries the observer's
 opaque context through status, errors and completion paths. Observer selection
 is fixed by method scope; per-channel observers are installed before Channel.Open.
 Configuration is immutable after installation. Callbacks run synchronously on the
-I/O thread under ingress, before teardown. They must not wait in production or
-reenter native code; the Boundless lock order is ingress then lifecycle/book.
-No caller may enter native ingress while holding a lock acquired by the callback.
+I/O thread under the shutdown guard before teardown. They must not wait in
+production or reenter native code.
 These checkpoints use private envelope fields, first-write status setters and the
 single generated receive entry, rather than changing close classification.
 
@@ -1172,8 +1127,8 @@ by this completion-owner decision; their commands and results remain historical.
 
 Rebased the observer line onto 355458c7fd33f2bbd7e6de28b10b4898ad31284e.
 Keep #378's shared rejection admission, bounded Close write, genuine completed
-error precedence and #369's CloseOk-only poison admission. Ingress precedes the
-shutdown guard, which precedes channel receiver effects. Rejected Connection.Close
+error precedence and #369's CloseOk-only poison admission. The
+shutdown guard precedes channel receiver effects. Rejected Connection.Close
 keeps the observed envelope on the same original ProtocolViolation handed to the
 one reject_frame_error checkpoint; it does not queue the old unowned Close path.
 
