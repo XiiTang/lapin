@@ -403,17 +403,52 @@ impl PartialEq for Consumer {
 
 impl Eq for Consumer {}
 
+/// One registration's retirement receipt. Calls run under the registry or
+/// exchange lock. Only update local state here. Do not block or reenter lapin.
+pub trait ConsumerRetirement: fmt::Debug + Send + Sync {
+    /// Claim the first exact Cancel. Return false if the claim was revoked.
+    fn try_issue(&self) -> bool;
+
+    /// Deposit the original Cancel result and any implied shutdown cause.
+    /// Ok(None) means retirement before issue. A failed registration never
+    /// acquires a receipt and simply drops the sink.
+    fn finish(self: Box<Self>, result: Result<Option<()>>, implied: Option<Error>);
+}
+
+pub(crate) type Retirement = Option<Box<dyn ConsumerRetirement>>;
+
+struct CancelState {
+    retirement: Retirement,
+    outcome: Option<CancelResult>,
+}
+
 type CancelResult = (Result<()>, Option<Error>);
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct CancelExchange {
-    outcome: Arc<Mutex<Option<CancelResult>>>,
+    state: Arc<Mutex<CancelState>>,
     listener: Listener,
 }
 
 impl CancelExchange {
+    pub(crate) fn new(retirement: Retirement) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(CancelState {
+                retirement,
+                outcome: None,
+            })),
+            listener: Listener::default(),
+        }
+    }
+
     pub(crate) fn finish(&self, result: Result<()>, implied: Option<Error>) {
-        *self.outcome.lock().unwrap() = Some((result, implied));
+        {
+            let mut state = self.state.lock().unwrap();
+            if let Some(sink) = state.retirement.take() {
+                sink.finish(result.clone().map(Some), implied.clone());
+            }
+            state.outcome = Some((result, implied));
+        }
         self.listener.notify();
     }
 
@@ -422,7 +457,7 @@ impl CancelExchange {
         future::poll_fn(|cx| {
             loop {
                 listener.arm();
-                if let Some(result) = self.outcome.lock().unwrap().clone() {
+                if let Some(result) = self.state.lock().unwrap().outcome.clone() {
                     return Poll::Ready(result);
                 }
                 if listener.poll(cx).is_pending() {
@@ -627,6 +662,83 @@ mod test {
             BasicConsumeOptions::default(),
             FieldTable::default(),
         )
+    }
+
+    #[derive(Debug)]
+    struct Receipt {
+        live: bool,
+        answer: std::sync::mpsc::Sender<(Result<Option<()>>, Option<Error>)>,
+    }
+
+    impl ConsumerRetirement for Receipt {
+        fn try_issue(&self) -> bool {
+            self.live
+        }
+
+        fn finish(self: Box<Self>, result: Result<Option<()>>, implied: Option<Error>) {
+            self.answer.send((result, implied)).unwrap();
+        }
+    }
+
+    #[test]
+    fn retirement_sink_covers_revocation_immediate_failure_and_shutdown() {
+        let registry = crate::consumers::Consumers::default();
+        let register = |live| {
+            let consumer = create_consumer("tag", "q");
+            let (answer, rx) = std::sync::mpsc::channel();
+            registry.register(
+                consumer.tag(),
+                consumer.clone(),
+                None,
+                Some(Box::new(Receipt { live, answer })),
+            );
+            (consumer, rx)
+        };
+        let (consumer, rx) = register(false);
+        assert!(
+            registry
+                .cancel_exact(&consumer, |_, _| panic!("revoked"))
+                .is_err()
+        );
+        registry.cancel();
+        assert_eq!(rx.try_recv().unwrap().0.unwrap(), None);
+
+        let (consumer, rx) = register(true);
+        registry
+            .cancel_exact(&consumer, |_, exchange| {
+                exchange.finish(Err(ErrorKind::StaleGeneration.into()), None);
+            })
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap().0.unwrap_err().kind(),
+            ErrorKind::StaleGeneration
+        ));
+        registry.cancel();
+
+        let (consumer, rx) = register(true);
+        let exchange = registry
+            .cancel_exact(&consumer, |_, _| {})
+            .unwrap()
+            .unwrap();
+        registry.error(ErrorKind::ChannelsLimitReached.into(), false);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        exchange.finish(Ok(()), Some(ErrorKind::ChannelsLimitReached.into()));
+        let (result, cause) = rx.try_recv().unwrap();
+        assert_eq!(result.unwrap(), Some(()));
+        assert!(matches!(
+            cause.unwrap().kind(),
+            ErrorKind::ChannelsLimitReached
+        ));
+
+        let (_consumer, rx) = register(true);
+        registry.error(ErrorKind::ChannelsLimitReached.into(), false);
+        assert!(matches!(
+            rx.try_recv().unwrap().0.unwrap_err().kind(),
+            ErrorKind::ChannelsLimitReached
+        ));
     }
 
     #[test]

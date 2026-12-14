@@ -1,6 +1,6 @@
 use crate::{
     Error, ErrorKind, Result,
-    consumer::{CancelExchange, Consumer},
+    consumer::{CancelExchange, Consumer, Retirement},
     limits::ConsumerSlot,
     shared::SharedRwLock,
     types::ShortString,
@@ -18,6 +18,15 @@ use std::{
 struct Registered {
     consumer: Consumer,
     _slot: Option<ConsumerSlot>,
+    retirement: Retirement,
+}
+
+impl Registered {
+    fn retire(&mut self, result: Result<()>) {
+        if let Some(sink) = self.retirement.take() {
+            sink.finish(result.map(|()| None), None);
+        }
+    }
 }
 
 impl fmt::Debug for Registered {
@@ -37,14 +46,19 @@ impl Consumers {
         tag: ShortString,
         consumer: Consumer,
         slot: Option<ConsumerSlot>,
+        retirement: Retirement,
     ) {
-        self.write().insert(
+        let mut entries = self.write();
+        if let Some(mut old) = entries.insert(
             tag,
             Registered {
                 consumer,
                 _slot: slot,
+                retirement,
             },
-        );
+        ) {
+            old.retire(Err(ErrorKind::StaleGeneration.into()));
+        }
     }
 
     pub(crate) fn deregister<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)
@@ -52,7 +66,8 @@ impl Consumers {
         ShortString: Borrow<S>,
     {
         let mut entries = self.write();
-        if let Some(registered) = entries.get(consumer_tag) {
+        if let Some(registered) = entries.get_mut(consumer_tag) {
+            registered.retire(Ok(()));
             registered.consumer.cancel_by_peer();
             entries.remove(consumer_tag);
         }
@@ -69,7 +84,7 @@ impl Consumers {
         consumer: &Consumer,
         dispatch: impl FnOnce(Consumer, CancelExchange),
     ) -> Result<Option<CancelExchange>> {
-        let entries = self.write();
+        let mut entries = self.write();
         if let Some(exchange) = consumer.cancel_exchange() {
             return Ok(Some(exchange));
         }
@@ -77,10 +92,17 @@ impl Consumers {
             return Ok(None);
         }
         let entry = entries
-            .get(&consumer.tag())
+            .get_mut(&consumer.tag())
             .filter(|entry| entry.consumer == *consumer)
             .ok_or_else(|| Error::from(ErrorKind::StaleGeneration))?;
-        let exchange = CancelExchange::default();
+        if entry
+            .retirement
+            .as_ref()
+            .is_some_and(|sink| !sink.try_issue())
+        {
+            return Err(ErrorKind::StaleGeneration.into());
+        }
+        let exchange = CancelExchange::new(entry.retirement.take());
         entry.consumer.start_cancel_exchange(exchange.clone());
         dispatch(entry.consumer.clone(), exchange.clone());
         Ok(Some(exchange))
@@ -89,9 +111,10 @@ impl Consumers {
     pub(crate) fn finish_cancel(&self, tag: &ShortString, target: Option<&Consumer>) {
         let mut entries = self.write();
         if let Some(entry) = entries
-            .get(tag)
+            .get_mut(tag)
             .filter(|entry| Some(&entry.consumer) == target)
         {
+            entry.retire(Ok(()));
             entry.consumer.cancel();
             entries.remove(tag);
         }
@@ -110,13 +133,15 @@ impl Consumers {
     }
 
     pub(crate) fn cancel(&self) {
-        for (_, registered) in self.write().drain() {
+        for (_, mut registered) in self.write().drain() {
+            registered.retire(Ok(()));
             registered.consumer.cancel();
         }
     }
 
     pub(crate) fn error(&self, error: Error, recover: bool) {
-        for (_, registered) in self.write().drain() {
+        for (_, mut registered) in self.write().drain() {
+            registered.retire(Err(error.clone()));
             if recover {
                 registered.consumer.send_error(error.clone());
             } else {

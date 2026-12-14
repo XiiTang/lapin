@@ -159,7 +159,7 @@ pub use connection::{Connect, Connection, ConnectionDriver};
 pub use connection_builder::{ConnectionBuilder, DefaultConnectionBuilder};
 pub use connection_properties::ConnectionProperties;
 pub use connection_status::{ConnectionState, ConnectionStatus};
-pub use consumer::{Consumer, ConsumerDelegate};
+pub use consumer::{Consumer, ConsumerDelegate, ConsumerRetirement};
 pub use error::{Error, ErrorKind, RemoteClose, RemoteCloseObserver, Result};
 pub use events::Event;
 pub use exchange::ExchangeKind;

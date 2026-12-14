@@ -329,10 +329,31 @@ impl Channel {
         options: BasicConsumeOptions,
         arguments: FieldTable,
     ) -> Result<crate::Completion<Consumer>> {
+        self.basic_consume_completion_with_retirement(queue, consumer_tag, options, arguments, None)
+    }
+
+    /// Bind an optional retirement sink before publishing the consumer.
+    pub fn basic_consume_completion_with_retirement(
+        &self,
+        queue: ShortString,
+        consumer_tag: ShortString,
+        options: BasicConsumeOptions,
+        arguments: FieldTable,
+        retirement: Option<Box<dyn crate::ConsumerRetirement>>,
+    ) -> Result<crate::Completion<Consumer>> {
         let id = self.id;
         Promise::map_dispatch(
             "basic.consume.external",
-            || self.do_basic_consume_completion(queue, consumer_tag, options, arguments, None),
+            || {
+                self.do_basic_consume_completion(
+                    queue,
+                    consumer_tag,
+                    options,
+                    arguments,
+                    None,
+                    retirement,
+                )
+            },
             move |consumer| consumer.external(id),
         )
     }
@@ -443,7 +464,7 @@ impl Channel {
 
     #[cfg(test)]
     pub(crate) fn register_consumer(&self, tag: ShortString, consumer: Consumer) {
-        self.consumers.register(tag, consumer, None);
+        self.consumers.register(tag, consumer, None, None);
     }
 
     /// Refuses a method whose whole frame would exceed the connection's
@@ -1604,7 +1625,7 @@ impl Channel {
         options: BasicConsumeOptions,
         arguments: FieldTable,
         original: Option<Consumer>,
-        slot: crate::limits::ConsumerSlot,
+        (slot, retirement): (crate::limits::ConsumerSlot, crate::consumer::Retirement),
     ) -> Result<()> {
         let consumer = original.unwrap_or_else(|| {
             Consumer::new(
@@ -1616,8 +1637,12 @@ impl Channel {
                 arguments,
             )
         });
-        self.consumers
-            .register(method.consumer_tag, consumer.clone(), Some(slot));
+        self.consumers.register(
+            method.consumer_tag,
+            consumer.clone(),
+            Some(slot),
+            retirement,
+        );
         resolver.resolve(consumer);
         Ok(())
     }

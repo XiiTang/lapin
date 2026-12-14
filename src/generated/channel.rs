@@ -225,7 +225,7 @@ pub(crate) enum Reply {
         BasicConsumeOptions,
         FieldTable,
         Option<Consumer>,
-        crate::limits::ConsumerSlot,
+        (crate::limits::ConsumerSlot, crate::consumer::Retirement),
     ),
     BasicCancelOk(PromiseResolver<()>, ShortString, Option<Consumer>),
     BasicGetOk(PromiseResolver<Option<BasicGetMessage>>),
@@ -484,7 +484,7 @@ impl Channel {
         arguments: FieldTable,
         original: Option<Consumer>,
     ) -> Result<Consumer> {
-        self.do_basic_consume_completion(queue, consumer_tag, options, arguments, original)?
+        self.do_basic_consume_completion(queue, consumer_tag, options, arguments, original, None)?
             .await
     }
 
@@ -497,6 +497,7 @@ impl Channel {
         options: BasicConsumeOptions,
         arguments: FieldTable,
         original: Option<Consumer>,
+        retirement: crate::consumer::Retirement,
     ) -> Result<crate::Completion<Consumer>> {
         if !self.status.connected() {
             return Err(self.status.state_error("basic.consume"));
@@ -518,7 +519,7 @@ impl Channel {
             options,
             creation_arguments,
             original,
-            slot,
+            (slot, retirement),
         );
         let nowait_reply = nowait.then(|| protocol::basic::ConsumeOk {
             consumer_tag: consumer_tag.clone(),
@@ -562,7 +563,7 @@ impl Channel {
                 options,
                 creation_arguments,
                 original,
-                slot,
+                registration,
             )) => self.on_basic_consume_ok_received(
                 method,
                 resolver,
@@ -571,7 +572,7 @@ impl Channel {
                 options,
                 creation_arguments,
                 original,
-                slot,
+                registration,
             ),
             unexpected => self.handle_invalid_contents(
                 format!(

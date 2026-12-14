@@ -636,7 +636,7 @@ async fn abandonment_resumes_a_held_header_without_releasing_a_reservation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
+async fn retirement_sink_follows_the_original_cancel_across_tag_reuse() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (delivered, retire) = tokio::sync::oneshot::channel();
@@ -715,27 +715,49 @@ async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
     });
     let connection = connect(address, None).await;
     let channel = ends(connection.create_channel()).await.unwrap();
-    let old = ends(channel.basic_consume(
-        "q".into(),
-        "reused".into(),
-        Default::default(),
-        Default::default(),
-    ))
-    .await
-    .unwrap();
+    #[derive(Debug)]
+    struct Sink(tokio::sync::oneshot::Sender<crate::Result<Option<()>>>);
+    impl crate::ConsumerRetirement for Sink {
+        fn try_issue(&self) -> bool {
+            true
+        }
+
+        fn finish(
+            self: Box<Self>,
+            result: crate::Result<Option<()>>,
+            implied: Option<crate::Error>,
+        ) {
+            assert!(implied.is_none());
+            self.0.send(result).unwrap();
+        }
+    }
+    let consume = || {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let grant = channel
+            .basic_consume_completion_with_retirement(
+                "q".into(),
+                "reused".into(),
+                Default::default(),
+                Default::default(),
+                Some(Box::new(Sink(tx))),
+            )
+            .unwrap();
+        (grant, rx)
+    };
+    let (grant, mut old_receipt) = consume();
+    let old = ends(grant).await.unwrap();
     let (issued, first) = cancel(&channel, &old);
     assert!(issued);
     let (issued, joined) = cancel(&channel, &old);
     assert!(issued);
     ends(old.retired()).await;
-    let mut replacement = ends(channel.basic_consume(
-        "q".into(),
-        "reused".into(),
-        Default::default(),
-        Default::default(),
-    ))
-    .await
-    .unwrap();
+    assert!(matches!(
+        old_receipt.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    let (grant, mut replacement_receipt) = consume();
+    let mut replacement = ends(grant).await.unwrap();
+    assert_eq!(ends(old_receipt).await.unwrap().unwrap(), Some(()));
     assert_eq!(ends(first).await.unwrap().unwrap(), Some(()));
     assert_eq!(ends(joined).await.unwrap().unwrap(), Some(()));
     let (issued, already_joined) = cancel(&channel, &old);
@@ -746,6 +768,7 @@ async fn an_old_cancel_receipt_cannot_retire_a_reused_tag() {
     assert!(!replacement.is_retired());
     delivered.send(()).unwrap();
     ends(replacement.retired()).await;
+    assert_eq!(replacement_receipt.try_recv().unwrap().unwrap(), None);
     let (issued, retired) = cancel(&channel, &replacement);
     assert!(!issued);
     assert_eq!(ends(retired).await.unwrap().unwrap(), None);

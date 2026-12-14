@@ -1971,3 +1971,20 @@ the local fallback. Boundless's inherited-cancellation and aborted-open
 fixtures distinguish its local stop from a genuine physical loss.
 `internal_rpc::tests::a_supplied_driver_stop_releases_waiters_without_an_observed_failure`
 drives both sources while a native write is pending.
+
+## Consumer retirement receipt
+
+Boundless `src/protocols/amqp/completion.rs` needs retirement to reach the
+release owner even while its observer is parked. Upstream has no exact
+Cancel exchange or retirement receipt, including in v4.13.0. Attach the
+optional sink at registration. A revoked issue fails with StaleGeneration
+before dispatch. Otherwise only the first exact issue transfers the sink.
+Peer deregistration, replacement and channel drains settle a still-held sink
+before notification. After issue the original exchange delivers its result
+and implied shutdown cause before waking joiners. Ordinary cancellation,
+recovery, timeouts and error delivery retain their existing behavior.
+
+The `retirement_sink` tests in `src/consumer.rs` and
+`src/connection/receive_pause_tests.rs` exercise revoked and synchronous
+issue, channel drains, shutdown, peer cancellation before and after issue,
+joined observers and tag reuse on a supplied peer.
