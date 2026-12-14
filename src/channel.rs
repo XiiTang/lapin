@@ -719,6 +719,7 @@ impl Channel {
                 .status
                 .guard_generation(self.expected_generation)
                 .inspect_err(|e| self.internal_rpc.set_connection_error(e.clone()))?;
+            resolver.observe_dispatch();
             self.frames.push_frames(self.id, frames, resolver);
         }
         self.wake();

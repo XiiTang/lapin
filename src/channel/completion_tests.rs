@@ -231,6 +231,59 @@ fn abandoned_publish_write_hands_its_confirm_to_the_owner() {
 }
 
 #[test]
+fn split_publish_observes_the_last_write_even_before_dispatch_returns() {
+    for blocked in [true, false] {
+        let (channel, _rpc) = channel(crate::ConnectionProperties::default());
+        let (send, written) = mpsc::channel();
+        let (confirmed, confirmation) = mpsc::channel();
+        crate::observe_dispatch(
+            || {
+                let write = channel.basic_publish_split_completion(
+                    "".into(),
+                    "queue".into(),
+                    BasicPublishOptions::default(),
+                    b"body",
+                    BasicProperties::default(),
+                    move |result| confirmed.send(result).unwrap(),
+                )?;
+                assert!(matches!(
+                    confirmation.try_recv(),
+                    Ok(Ok(Confirmation::NotRequested))
+                ));
+                if blocked {
+                    // Flow is off. The writer cannot take the publication.
+                    assert!(channel.frames.pop(false).is_none());
+                } else {
+                    // Keep dispatch parked before it can return the receiver.
+                    // Writing the method and header still leaves the body owed.
+                    let write_next = || {
+                        let frame = channel.frames.pop(true).unwrap();
+                        frame.into_serialized_frame(1).1.resolve();
+                    };
+                    write_next();
+                    write_next();
+                    assert!(matches!(written.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                    write_next();
+                    assert!(matches!(written.try_recv(), Ok(Ok(()))));
+                }
+                Ok(write)
+            },
+            move |result| send.send(result).unwrap(),
+        );
+        if blocked {
+            assert!(matches!(written.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            channel
+                .frames
+                .drop_pending(ErrorKind::MissingHeartbeatError.into());
+            assert!(matches!(
+                written.try_recv(),
+                Ok(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError)
+            ));
+        }
+    }
+}
+
+#[test]
 fn split_publish_keeps_confirm_on_write_failure() {
     for write_ok in [false, true] {
         for confirm_first in [false, true] {

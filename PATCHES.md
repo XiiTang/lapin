@@ -1972,7 +1972,9 @@ fixtures distinguish its local stop from a genuine physical loss.
 `internal_rpc::tests::a_supplied_driver_stop_releases_waiters_without_an_observed_failure`
 drives both sources while a native write is pending.
 
-## Consumer retirement receipt
+## G21 receipts
+
+### Consumer retirement
 
 Boundless `src/protocols/amqp/completion.rs` needs retirement to reach the
 release owner even while its observer is parked. Upstream has no exact
@@ -1988,3 +1990,19 @@ The `retirement_sink` tests in `src/consumer.rs` and
 `src/connection/receive_pause_tests.rs` exercise revoked and synchronous
 issue, channel drains, shutdown, peer cancellation before and after issue,
 joined observers and tag reuse on a supplied peer.
+
+### Publish without confirms
+
+Bind the dispatch observer to the split write resolver after generation
+validation and before queueing the frames. Boundless uses this in
+`src/protocols/amqp/publish.rs` to settle recovery at the Written receipt
+in `src/protocols/amqp/completion.rs`. A blocked write can hold the shared
+connection turn after the caller leaves. A completed write must end that
+wait even if the submitting task pauses before attaching a receiver.
+Reporting and join still consume both the write and confirmation results.
+
+Upstream still resolves the write on the final frame. Queueing and
+`NotRequested` do not prove write progress. Confirming publication and
+ordinary receivers keep their existing behavior. The split publish test in
+`src/channel/completion_tests.rs` holds flow off through a write failure
+and completes a separate write before dispatch returns.
