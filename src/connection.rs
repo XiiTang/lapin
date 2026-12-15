@@ -1029,7 +1029,7 @@ mod tests {
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::WillReceiveContent(
                 class_id,
-                DeliveryCause::Consume(Some(consumer.clone())),
+                DeliveryCause::Consume(Some(Box::new(consumer.clone()))),
             );
             assert_eq!(channel_state, expected_state);
         }
@@ -1045,7 +1045,7 @@ mod tests {
             channels.handle_frame(header_frame).unwrap();
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::ReceivingContent(
-                DeliveryCause::Consume(Some(consumer.clone())),
+                DeliveryCause::Consume(Some(Box::new(consumer.clone()))),
                 2,
             );
             assert_eq!(channel_state, expected_state);
@@ -1097,7 +1097,7 @@ mod tests {
             let channel_state = channel.status().receiver_state();
             let expected_state = ChannelReceiverState::WillReceiveContent(
                 class_id,
-                DeliveryCause::Consume(Some(consumer.clone())),
+                DeliveryCause::Consume(Some(Box::new(consumer.clone()))),
             );
             assert_eq!(channel_state, expected_state);
         }

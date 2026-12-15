@@ -124,7 +124,7 @@ pub(crate) enum ChannelReceiverState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeliveryCause {
-    Consume(Option<Consumer>),
+    Consume(Option<Box<Consumer>>),
     Get,
     Return,
 }
@@ -132,7 +132,9 @@ pub(crate) enum DeliveryCause {
 impl DeliveryCause {
     pub(crate) fn retains_content(&self) -> bool {
         match self {
-            Self::Consume(consumer) => consumer.as_ref().is_some_and(Consumer::retains_deliveries),
+            Self::Consume(consumer) => consumer
+                .as_deref()
+                .is_some_and(Consumer::retains_deliveries),
             Self::Get | Self::Return => true,
         }
     }

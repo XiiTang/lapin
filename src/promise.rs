@@ -45,6 +45,7 @@ pub struct DispatchKey(Arc<()>);
 
 impl DispatchKey {
     /// Reports whether both keys identify the same dispatch.
+    #[must_use]
     pub fn same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

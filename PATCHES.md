@@ -2045,3 +2045,11 @@ and completes a normal connection close. It also checks the publish error.
   A cancelled dial during this stop must let join finish successfully.
   The immediate-stop and pre-poll stop tests in `supplied_driver` check
   handshake failure, join and transport release.
+
+### Lint cleanup
+
+Box the optional consumer in the receive state used for AMQP deliveries
+so Get and Return do not carry space for a Consumer. The same consumer
+still receives the header and body. Mark DispatchKey::same as must-use
+for the receipt comparisons in the AMQP adapter. The delivery sequence
+and dispatch tests cover both paths.

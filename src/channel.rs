@@ -1676,9 +1676,10 @@ impl Channel {
     fn on_basic_deliver_received(&self, method: protocol::basic::Deliver) -> Result<()> {
         let class_id = method.get_amqp_class_id();
         let consumer = self.consumers.get(&method.consumer_tag);
-        let killswitch = self
-            .status
-            .set_will_receive(class_id, DeliveryCause::Consume(consumer.clone()))?;
+        let killswitch = self.status.set_will_receive(
+            class_id,
+            DeliveryCause::Consume(consumer.clone().map(Box::new)),
+        )?;
         if let Some(consumer) = consumer {
             let mut delivery = Delivery::new(
                 self.id,
