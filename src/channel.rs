@@ -1149,6 +1149,14 @@ impl Channel {
                 Error::from(ErrorKind::ProtocolError(error))
             }).map_err(|error| info!(channel=%self.id, ?method, code_to_error=%error, "Channel closed with a non-error code")).ok();
         self.set_closing(error.clone());
+        // A closed channel cannot resume a paused publication. Retire it
+        // before queuing CloseOk, which otherwise waits behind it forever.
+        self.frames.retire_paused(
+            self.id,
+            error
+                .clone()
+                .unwrap_or_else(|| self.status.state_error("channel.close received")),
+        );
         let channel = self.clone();
         self.internal_rpc
             .spawn(async move { channel.channel_close_ok(error).await });

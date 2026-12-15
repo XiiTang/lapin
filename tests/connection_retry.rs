@@ -93,6 +93,13 @@ fn read_method(stream: &mut TcpStream) -> connection::AMQPMethod {
 }
 
 fn read_method_up_to(stream: &mut TcpStream, max_size: usize) -> connection::AMQPMethod {
+    match read_frame(stream, max_size) {
+        AMQPFrame::Method(0, AMQPClass::Connection(method)) => method,
+        frame => panic!("unexpected frame: {frame:?}"),
+    }
+}
+
+fn read_frame(stream: &mut TcpStream, max_size: usize) -> AMQPFrame {
     let mut header = [0; 7];
     stream.read_exact(&mut header).unwrap();
     let size = u32::from_be_bytes(header[3..7].try_into().unwrap()) as usize;
@@ -100,10 +107,7 @@ fn read_method_up_to(stream: &mut TcpStream, max_size: usize) -> connection::AMQ
     let mut bytes = vec![0; 7 + size + 1];
     bytes[..7].copy_from_slice(&header);
     stream.read_exact(&mut bytes[7..]).unwrap();
-    match parse_frame(bytes.as_slice()).unwrap().1 {
-        AMQPFrame::Method(0, AMQPClass::Connection(method)) => method,
-        frame => panic!("unexpected frame: {frame:?}"),
-    }
+    parse_frame(bytes.as_slice()).unwrap().1
 }
 
 fn send_start(stream: &mut TcpStream) {
@@ -899,5 +903,111 @@ async fn half_close_after_start_rejects_instead_of_replaying_authentication() {
     .unwrap_err();
     assert!(matches!(error.kind(), ErrorKind::IOError(error)
         if error.kind() == std::io::ErrorKind::ConnectionAborted));
+    server.join().unwrap();
+}
+
+#[tokio::test]
+async fn peer_close_retires_paused_publish_and_receives_close_ok() {
+    use amq_protocol::protocol::channel::{self, AMQPMethod as Method};
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (paused, ready) = std::sync::mpsc::channel();
+    let (acknowledged, received) = std::sync::mpsc::channel();
+    let (queued, close) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        read_header(&mut stream);
+        send_start(&mut stream);
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::StartOk(_)
+        ));
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::Tune(connection::Tune {
+                channel_max: 8,
+                frame_max: 4096,
+                heartbeat: 0,
+            }),
+        );
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::TuneOk(_)
+        ));
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::Open(_)
+        ));
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::OpenOk(connection::OpenOk {}),
+        );
+        let send = |stream: &mut TcpStream, method| {
+            let frame = AMQPFrame::Method(1, AMQPClass::Channel(method));
+            let bytes = gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0;
+            stream.write_all(&bytes).unwrap();
+        };
+        let read = |stream: &mut TcpStream| match read_frame(stream, 4096) {
+            AMQPFrame::Method(1, AMQPClass::Channel(method)) => method,
+            frame => panic!("unexpected frame: {frame:?}"),
+        };
+        assert!(matches!(read(&mut stream), Method::Open(_)));
+        send(&mut stream, Method::OpenOk(channel::OpenOk {}));
+        send(&mut stream, Method::Flow(channel::Flow { active: false }));
+        assert!(matches!(read(&mut stream), Method::FlowOk(ok) if !ok.active));
+        paused.send(()).unwrap();
+        close.recv_timeout(TIMEOUT).unwrap();
+        send(
+            &mut stream,
+            Method::Close(channel::Close {
+                reply_code: 404,
+                reply_text: "gone".into(),
+                class_id: 60,
+                method_id: 40,
+            }),
+        );
+        assert!(matches!(read(&mut stream), Method::CloseOk(_)));
+        acknowledged.send(()).unwrap();
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::Close(_)
+        ));
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::CloseOk(connection::CloseOk {}),
+        );
+    });
+    let connection =
+        Connection::connect_with_runtime(&uri, properties(0), Runtime::tokio_current())
+            .await
+            .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    tokio::task::spawn_blocking(move || ready.recv_timeout(TIMEOUT))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut publish = Box::pin(channel.basic_publish(
+        "".into(),
+        "queue".into(),
+        Default::default(),
+        b"paused",
+        Default::default(),
+    ));
+    std::future::poll_fn(|cx| {
+        assert!(publish.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    queued.send(()).unwrap();
+    let error = tokio::time::timeout(TIMEOUT, publish)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::ProtocolError(_)));
+    tokio::task::spawn_blocking(move || received.recv_timeout(TIMEOUT))
+        .await
+        .unwrap()
+        .unwrap();
+    connection.close(200, "done".into()).await.unwrap();
     server.join().unwrap();
 }

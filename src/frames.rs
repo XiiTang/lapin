@@ -182,6 +182,13 @@ impl Frames {
         Inner::cancel_expected_replies(replies, error)
     }
 
+    pub(crate) fn retire_paused(&self, channel: ChannelId, error: Error) {
+        let mut inner = self.lock_inner();
+        if inner.paused_channels.contains(&channel) {
+            inner.drop_frames_for_channel(channel, error);
+        }
+    }
+
     pub(crate) fn drop_frames_for_channel(&self, channel_id: ChannelId, error: Error) {
         self.lock_inner().drop_frames_for_channel(channel_id, error)
     }
