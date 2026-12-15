@@ -3,6 +3,7 @@ use crate::{
     acker::Acker,
     error_holder::ErrorHolder,
     internal_rpc::InternalRPCHandle,
+    killswitch::KillSwitch,
     protocol::AMQPError,
     types::ShortString,
     types::{ChannelId, DeliveryTag, MessageCount, ReplyCode},
@@ -26,6 +27,8 @@ pub struct Delivery {
     /// The delivery tag of the message. Use this for
     /// acknowledging the message.
     pub delivery_tag: DeliveryTag,
+    /// Channel generation in which this delivery tag was received.
+    pub generation: u64,
 
     /// The exchange of the message. May be an empty string
     /// if the default exchange is used.
@@ -47,6 +50,7 @@ pub struct Delivery {
 
     /// The acker used to ack/nack the message
     pub acker: Acker,
+    pub(crate) reservation: Option<crate::limits::Reservation>,
 }
 
 impl Delivery {
@@ -66,7 +70,8 @@ impl Delivery {
             routing_key,
             redelivered,
             None,
-            ErrorHolder::default(),
+            None,
+            KillSwitch::default(),
         );
         this.data = data;
         this
@@ -79,16 +84,19 @@ impl Delivery {
         routing_key: ShortString,
         redelivered: bool,
         internal_rpc: Option<InternalRPCHandle>,
-        poison: ErrorHolder,
+        error: Option<ErrorHolder>,
+        killswitch: KillSwitch,
     ) -> Self {
         Self {
+            generation: 0,
+            reservation: None,
             delivery_tag,
             exchange,
             routing_key,
             redelivered,
             properties: BasicProperties::default(),
             data: Vec::default(),
-            acker: Acker::new(channel_id, delivery_tag, internal_rpc, poison),
+            acker: Acker::new(channel_id, delivery_tag, internal_rpc, error, killswitch),
         }
     }
 
@@ -127,7 +135,7 @@ impl BasicGetMessage {
         redelivered: bool,
         message_count: MessageCount,
         internal_rpc: InternalRPCHandle,
-        poison: ErrorHolder,
+        killswitch: KillSwitch,
     ) -> Self {
         Self {
             delivery: Delivery::new(
@@ -137,7 +145,8 @@ impl BasicGetMessage {
                 routing_key,
                 redelivered,
                 Some(internal_rpc),
-                poison,
+                None,
+                killswitch,
             ),
             message_count,
         }
@@ -183,9 +192,9 @@ impl BasicReturnMessage {
         routing_key: ShortString,
         reply_code: ReplyCode,
         reply_text: ShortString,
-        poison: ErrorHolder,
+        killswitch: KillSwitch,
     ) -> Self {
-        let delivery = Delivery::new(0, 0, exchange, routing_key, false, None, poison);
+        let delivery = Delivery::new(0, 0, exchange, routing_key, false, None, None, killswitch);
         // We cannot ack a returned message
         delivery.acker.invalidate();
         Self {

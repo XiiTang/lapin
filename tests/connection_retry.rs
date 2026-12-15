@@ -35,7 +35,7 @@ async fn canceling_pending_connect_aborts_tcp_dial() {
     let dial = async move |_, _| {
         let _guard = DialDrop(dropped_tx.clone());
         let _ = started_tx.send(());
-        std::future::pending().await
+        std::future::pending::<lapin::Result<futures_lite::io::Cursor<Vec<u8>>>>().await
     };
     let mut connection = Box::pin(Connection::connector(
         "amqp://127.0.0.1".parse().unwrap(),
@@ -126,7 +126,10 @@ fn send_start(stream: &mut TcpStream) {
 #[tokio::test]
 async fn unlimited_server_offer_keeps_buffers_bounded() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -180,7 +183,10 @@ async fn unlimited_server_offer_keeps_buffers_bounded() {
 #[tokio::test]
 async fn outbound_handshake_frame_grows_past_initial_buffer() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -256,7 +262,10 @@ async fn inbound_handshake_frame_grows_past_initial_buffer() {
     const INITIAL_BUFFER_SIZE: usize = 64 * 1024;
     let challenge = (0..100 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let expected = challenge.clone();
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
@@ -381,7 +390,10 @@ async fn uri_connection_timeout_bounds_the_dial() {
 #[tokio::test]
 async fn oversized_outbound_handshake_frame_fails_instead_of_retrying_forever() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -397,14 +409,22 @@ async fn oversized_outbound_handshake_frame_fails_instead_of_retrying_forever() 
     .await
     .expect("oversized outbound frame left connect pending")
     .unwrap_err();
-    assert!(matches!(error.kind(), ErrorKind::SerialisationError(_)));
+    assert!(
+        matches!(error.kind(), ErrorKind::OutboundLimitExceeded {
+        limit: lapin::OutboundLimit::FrameBytes, maximum: 16_777_216, observed,
+    } if *observed > 16_777_216),
+        "{error}"
+    );
     server.join().unwrap();
 }
 
 #[tokio::test]
 async fn oversized_inbound_header_fails_before_payload_arrives() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -418,7 +438,16 @@ async fn oversized_inbound_header_fails_before_payload_arrives() {
     .await
     .expect("oversized inbound frame left connect pending")
     .unwrap_err();
-    assert!(matches!(error.kind(), ErrorKind::ProtocolError(_)));
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::FrameTooLarge {
+                maximum: 16_777_216,
+                observed: 16_777_225,
+            }
+        ),
+        "{error}"
+    );
     server.join().unwrap();
 }
 
@@ -865,7 +894,7 @@ async fn initial_half_close_rejects_when_retries_are_exhausted() {
         .expect("exhausted connection stayed pending")
         .unwrap_err();
         assert!(matches!(error.kind(), ErrorKind::IOError(error)
-            if error.kind() == std::io::ErrorKind::ConnectionAborted));
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
         server.join().unwrap();
     }
 }
@@ -902,7 +931,7 @@ async fn half_close_after_start_rejects_instead_of_replaying_authentication() {
     .expect("handshake stayed pending after EOF")
     .unwrap_err();
     assert!(matches!(error.kind(), ErrorKind::IOError(error)
-        if error.kind() == std::io::ErrorKind::ConnectionAborted));
+        if error.kind() == std::io::ErrorKind::UnexpectedEof));
     server.join().unwrap();
 }
 

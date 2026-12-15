@@ -11,7 +11,7 @@ keywords = ["amqp", "rabbitmq", "messaging", "async", "client"]
 categories = ["asynchronous", "network-programming"]
 license = "MIT"
 build = "build.rs"
-rust-version = "1.89.0"
+rust-version = "1.91.0"
 
 [features]
 default                   = ["rustls", "default-runtime"]
@@ -47,6 +47,7 @@ version = "^1.0.50"
 optional = true
 
 [dependencies]
+zeroize = "1.9"
 async-trait = "^0.1.89"
 cfg-if = "^1.0"
 event-listener = "^5.0"
@@ -54,7 +55,8 @@ futures-core = "^0.3.31"
 futures-io = "^0.3.31"
 
 [dependencies.amq-protocol]
-version = "^10.7"
+git = "https://github.com/XiiTang/amq-protocol"
+rev = "5222cae3d30d007aeca23f70418fc77055055cc3"
 default-features = false
 
 [dependencies.async-rs]
@@ -82,7 +84,7 @@ smol = "^2.0"
 
 [dev-dependencies.tokio]
 version = "^1.53.3"
-features = ["macros", "rt-multi-thread", "time"]
+features = ["macros", "rt-multi-thread", "time", "net", "io-util", "sync", "test-util"]
 
 [dev-dependencies.tracing-subscriber]
 version = "^0.3.20"

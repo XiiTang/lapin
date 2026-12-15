@@ -1,8 +1,7 @@
 use crate::{
-    Connection, Error, PromiseResolver,
+    Error, PromiseResolver,
     channel::Reply,
-    connection_step::ConnectionStep,
-    internal_rpc::InternalRPCHandle,
+    connection_step::{ConnectionStep, HandshakeResolver},
     promise::Cancelable,
     types::{ChannelId, FrameSize},
 };
@@ -32,7 +31,36 @@ impl fmt::Debug for ExpectedReply {
 #[derive(Clone, Default)]
 pub(crate) struct Frames(Arc<Mutex<Inner>>);
 
+// Share only existing poison facts with queued RPCs. This has no reference to
+// Frames or a Connection, so a dropped command cannot create an ownership cycle.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FrameErrorContext(Arc<Mutex<Poison>>);
+#[derive(Debug, Default)]
+struct Poison {
+    connection: Option<Error>,
+    channels: HashMap<ChannelId, Error>,
+}
+impl FrameErrorContext {
+    pub(crate) fn remote_close(&self, id: ChannelId) -> Option<Arc<crate::error::ReceivedClose>> {
+        self.channel_poison(id)
+            .and_then(|error| error.remote_close_shared())
+    }
+
+    fn channel_poison(&self, id: ChannelId) -> Option<Error> {
+        let poison = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        poison
+            .channels
+            .get(&id)
+            .or(poison.connection.as_ref())
+            .cloned()
+    }
+}
+
 impl Frames {
+    pub(crate) fn error_context(&self) -> FrameErrorContext {
+        self.lock_inner().errors.clone()
+    }
+
     pub(crate) fn push(
         &self,
         channel_id: ChannelId,
@@ -41,6 +69,7 @@ impl Frames {
         expected_reply: Option<ExpectedReply>,
         resolver: Option<PromiseResolver<()>>,
     ) {
+        canceler.observe_dispatch();
         self.lock_inner()
             .push(channel_id, frame, canceler, expected_reply, resolver);
     }
@@ -79,10 +108,7 @@ impl Frames {
         }
     }
 
-    pub(crate) fn connection_resolver(
-        &self,
-        channel_id: ChannelId,
-    ) -> Option<PromiseResolver<Connection>> {
+    pub(crate) fn connection_resolver(&self, channel_id: ChannelId) -> Option<HandshakeResolver> {
         let resolver = self
             .find_connection_step(channel_id)
             .map(ConnectionStep::into_connection_resolver);
@@ -153,12 +179,30 @@ impl Frames {
             .next_expected_close_ok_reply(channel_id, error)
     }
 
+    pub(crate) fn matching_dispatch(
+        &self,
+        id: ChannelId,
+        class: u16,
+        method: u16,
+    ) -> Option<crate::DispatchKey> {
+        let inner = self.lock_inner();
+        let mut matches = inner.expected_replies.get(&id)?.iter().filter_map(|reply| {
+            let expected = reply.1.expected_dispatch()?;
+            (expected.class == class
+                && expected.method == method
+                && expected.written.load(std::sync::atomic::Ordering::Acquire))
+            .then_some(expected.key)
+        });
+        let key = matches.next()?;
+        matches.next().is_none().then_some(key)
+    }
+
     pub(crate) fn has_pending(&self) -> bool {
         self.lock_inner().has_pending()
     }
 
-    pub(crate) fn drop_pending(&self, error: Error, internal_rpc: &InternalRPCHandle) {
-        self.lock_inner().drop_pending(error, internal_rpc);
+    pub(crate) fn drop_pending(&self, error: Error) {
+        self.lock_inner().drop_pending(error);
     }
 
     pub(crate) fn take_expected_replies(
@@ -194,19 +238,47 @@ impl Frames {
     }
 
     pub(crate) fn poison_channel(&self, channel_id: ChannelId, error: Error) {
-        self.lock_inner().channels_poison.insert(channel_id, error);
+        self.lock_inner()
+            .errors
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .channels
+            .insert(channel_id, error);
+    }
+
+    pub(crate) fn channel_poison(&self, channel_id: ChannelId) -> Option<Error> {
+        self.lock_inner().check_poison(channel_id)
     }
 
     pub(crate) fn poison(&self) -> Option<Error> {
-        self.lock_inner().poison.clone()
+        self.lock_inner()
+            .errors
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .connection
+            .clone()
     }
 
     pub(crate) fn drop_poison(&self) {
-        self.lock_inner().poison.take();
+        self.lock_inner()
+            .errors
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .connection
+            .take();
     }
 
     pub(crate) fn drop_channel_poison(&self, channel_id: ChannelId) {
-        self.lock_inner().channels_poison.remove(&channel_id);
+        self.lock_inner()
+            .errors
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .channels
+            .remove(&channel_id);
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
@@ -268,13 +340,22 @@ impl FrameEntry {
 
 impl fmt::Display for FrameEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.frame.fmt(f)
+        match &self.frame {
+            AMQPFrame::ProtocolHeader(_) => f.write_str("protocol header"),
+            AMQPFrame::Method(channel, _) => write!(f, "method on channel {channel}"),
+            AMQPFrame::Header(channel, _) => write!(f, "content header on channel {channel}"),
+            AMQPFrame::Body(channel, bytes) => {
+                write!(f, "{} body bytes on channel {channel}", bytes.len())
+            }
+            AMQPFrame::Heartbeat | AMQPFrame::InvalidHeartbeat(_) => f.write_str("heartbeat"),
+        }
     }
 }
 
 pub(crate) struct FrameSending {
     canceler: Option<Box<dyn Cancelable + Send + Sync>>,
     resolver: Option<PromiseResolver<()>>,
+    request_written: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl FrameSending {
@@ -282,7 +363,11 @@ impl FrameSending {
         canceler: Option<Box<dyn Cancelable + Send + Sync>>,
         resolver: Option<PromiseResolver<()>>,
     ) -> Self {
-        Self { canceler, resolver }
+        Self {
+            canceler,
+            resolver,
+            request_written: None,
+        }
     }
 
     pub(crate) fn reject(&self, error: Error) {
@@ -294,6 +379,9 @@ impl FrameSending {
     }
 
     pub(crate) fn resolve(&self) {
+        if let Some(written) = &self.request_written {
+            written.store(true, std::sync::atomic::Ordering::Release);
+        }
         if let Some(resolver) = self.resolver.as_ref() {
             resolver.resolve(());
         }
@@ -311,8 +399,7 @@ struct Inner {
     paused_channels: HashSet<ChannelId>,
     blocked_channels: HashSet<ChannelId>,
     expected_replies: HashMap<ChannelId, VecDeque<ExpectedReply>>,
-    poison: Option<Error>,
-    channels_poison: HashMap<ChannelId, Error>,
+    errors: FrameErrorContext,
 }
 
 impl fmt::Debug for Frames {
@@ -334,8 +421,20 @@ impl Inner {
         expected_reply: Option<ExpectedReply>,
         resolver: Option<PromiseResolver<()>>,
     ) {
-        let sending = FrameSending::new(Some(canceler), resolver);
-        if let Some(error) = self.check_poison(channel_id) {
+        let mut sending = FrameSending::new(Some(canceler), resolver);
+        // Shutdown/recovery rejects ordinary work, but the peer's mandatory
+        // close acknowledgement still has to reach the wire on channel zero.
+        let close_ok = matches!(
+            (channel_id, &frame),
+            (
+                0,
+                AMQPFrame::Method(
+                    0,
+                    AMQPClass::Connection(crate::protocol::connection::AMQPMethod::CloseOk(_))
+                )
+            )
+        );
+        if let Some(error) = self.check_poison(channel_id).filter(|_| !close_ok) {
             trace!(channel=%channel_id, "Discarding frame because of poisoning");
             if let Some(reply) = expected_reply {
                 Self::cancel_expected_reply(reply, error.clone());
@@ -344,6 +443,11 @@ impl Inner {
             return;
         }
 
+        if let (AMQPFrame::Method(_, method), Some(reply)) = (&frame, &expected_reply) {
+            sending.request_written = reply
+                .1
+                .expect_method(method.get_amqp_class_id(), method.get_amqp_method_id());
+        }
         let entry = FrameEntry::new(frame, sending);
         if self.blocked_channels.contains(&channel_id) && !entry.is_channel_flow_control() {
             self.deferred_frames
@@ -374,7 +478,7 @@ impl Inner {
         let last_frame = frames.pop();
 
         if let Some(error) = self.check_poison(channel_id) {
-            trace!(channel=%channel_id, "Discarding frames because of poisoning");
+            trace!(channel=%channel_id, count=frames.len(), "Discarding frames because of poisoning");
             resolver.reject(error);
             return;
         }
@@ -399,10 +503,7 @@ impl Inner {
     }
 
     fn check_poison(&self, channel_id: ChannelId) -> Option<Error> {
-        self.channels_poison
-            .get(&channel_id)
-            .or(self.poison.as_ref())
-            .cloned()
+        self.errors.channel_poison(channel_id)
     }
 
     fn pop(&mut self) -> Option<FrameEntry> {
@@ -522,29 +623,28 @@ impl Inner {
             && self.deferred_frames.is_empty())
     }
 
-    fn drop_pending(&mut self, error: Error, internal_rpc: &InternalRPCHandle) {
-        Self::drop_pending_frames(&mut self.retry_frames, error.clone(), internal_rpc);
-        Self::drop_pending_frames(&mut self.publish_frames, error.clone(), internal_rpc);
-        Self::drop_pending_frames(&mut self.frames, error.clone(), internal_rpc);
+    fn drop_pending(&mut self, error: Error) {
+        Self::drop_pending_frames(&mut self.retry_frames, error.clone());
+        Self::drop_pending_frames(&mut self.publish_frames, error.clone());
+        Self::drop_pending_frames(&mut self.frames, error.clone());
         for frames in self.deferred_frames.values_mut() {
-            Self::drop_pending_frames(frames, error.clone(), internal_rpc);
+            Self::drop_pending_frames(frames, error.clone());
         }
         self.deferred_frames.clear();
         self.paused_channels.clear();
         self.blocked_channels.clear();
         self.clear_all_expected_replies(error.clone());
-        self.poison = Some(error);
+        self.errors
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .connection = Some(error);
     }
 
-    fn drop_pending_frames(
-        frames: &mut VecDeque<FrameEntry>,
-        error: Error,
-        internal_rpc: &InternalRPCHandle,
-    ) {
+    fn drop_pending_frames(frames: &mut VecDeque<FrameEntry>, error: Error) {
         for frame in std::mem::take(frames) {
             match frame.frame {
-                AMQPFrame::Method(channel_id, AMQPClass::Basic(AMQPMethod::Cancel(cancel))) => {
-                    internal_rpc.deregister_consumer(channel_id, cancel.consumer_tag);
+                AMQPFrame::Method(_, AMQPClass::Basic(AMQPMethod::Cancel(_))) => {
                     frame.sending.resolve();
                 }
                 _ => frame.reject(error.clone()),
@@ -587,7 +687,7 @@ impl Inner {
         while let Some(reply) = expected_replies.pop_front() {
             match &reply.0 {
                 Reply::ChannelCloseOk(_) => return Some(reply.0),
-                Reply::BasicCancelOk(resolver) => resolver.resolve(()), // Channel close means consumer is canceled automatically
+                Reply::BasicCancelOk(resolver, ..) => resolver.settle_cancel(error.clone()),
                 _ => reply.1.cancel(error.clone()),
             }
         }
@@ -609,7 +709,7 @@ impl Inner {
     fn cancel_expected_reply(reply: ExpectedReply, error: Error) {
         let ExpectedReply(reply, cancel) = reply;
         match reply {
-            Reply::BasicCancelOk(resolver) => resolver.resolve(()),
+            Reply::BasicCancelOk(resolver, ..) => resolver.settle_cancel(error),
             _ => cancel.cancel(error.clone()),
         }
     }
@@ -802,5 +902,63 @@ mod tests {
             AMQPFrame::Method(1, AMQPClass::Basic(AMQPMethod::Publish(_)))
         ));
         assert!(matches!(&*frames.pop().unwrap(), AMQPFrame::Header(1, _)));
+    }
+}
+#[cfg(test)]
+mod close_ok_tests {
+    use super::*;
+    use crate::{ErrorKind, Promise, protocol::connection};
+
+    #[test]
+    fn poisoned_admission_keeps_only_the_connection_close_acknowledgement() {
+        for recovery in [false, true] {
+            let cause: Error = std::io::Error::other("first close cause").into();
+            let frames = Frames::default();
+            if recovery {
+                frames.poison_channel(0, cause.clone());
+            } else {
+                frames.error_context().0.lock().unwrap().connection = Some(cause.clone());
+            }
+            let (ordinary, rejected) = Promise::new("ordinary work");
+            frames.push(
+                0,
+                AMQPFrame::Heartbeat,
+                Box::new(rejected.clone()),
+                None,
+                Some(rejected),
+            );
+            let error = ordinary.try_wait().unwrap().unwrap_err();
+            let (ErrorKind::IOError(expected), ErrorKind::IOError(actual)) =
+                (cause.kind(), error.kind())
+            else {
+                panic!("ordinary work keeps its original cause")
+            };
+            assert!(Arc::ptr_eq(expected, actual));
+            assert!(frames.pop().is_none());
+
+            let (written, resolver) = Promise::new("connection.close-ok");
+            frames.push(
+                0,
+                AMQPFrame::Method(
+                    0,
+                    AMQPClass::Connection(connection::AMQPMethod::CloseOk(connection::CloseOk {})),
+                ),
+                Box::new(resolver.clone()),
+                None,
+                Some(resolver),
+            );
+            assert!(
+                written.try_wait().is_none(),
+                "admission is not write completion"
+            );
+            let frame = frames.pop().expect("CloseOk admitted after poison");
+            assert!(matches!(
+                frame.frame,
+                AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::CloseOk(_)))
+            ));
+            frame.sending.resolve();
+            written.try_wait().unwrap().unwrap();
+            assert!(frames.pop().is_none());
+        }
     }
 }
