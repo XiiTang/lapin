@@ -41,6 +41,22 @@ impl ChannelStatus {
         Ok(Some(GenerationGuard { _guard: guard }))
     }
 
+    // Closing takes the write lock before retiring the channel's queues.
+    // Keep this read lock through enqueue even without a generation fence.
+    pub(crate) fn guard_publish(&self, expected: Option<u64>) -> Result<GenerationGuard<'_>> {
+        let guard = self.read();
+        if expected.is_some_and(|generation| guard.generation != generation) {
+            return Err(ErrorKind::StaleGeneration.into());
+        }
+        if guard.state != ChannelState::Connected {
+            return Err(
+                Error::from(ErrorKind::InvalidChannelState(guard.state, "basic.publish"))
+                    .with_remote_close(guard.remote_close()),
+            );
+        }
+        Ok(GenerationGuard { _guard: guard })
+    }
+
     pub(crate) fn new(
         id: ChannelId,
         internal_rpc: InternalRPCHandle,
@@ -234,8 +250,14 @@ impl ChannelStatus {
             .receive(channel_id, length, handler, error_handler, confirm_mode)
     }
 
-    pub(crate) fn set_send_flow(&self, flow: bool) {
-        self.write().send_flow = flow;
+    pub(crate) fn set_send_flow(&self, flow: bool, apply: impl FnOnce()) -> bool {
+        let mut inner = self.write();
+        if matches!(inner.state, ChannelState::Closing | ChannelState::Closed) {
+            return false;
+        }
+        inner.send_flow = flow;
+        apply();
+        true
     }
 
     fn read(&self) -> RwLockReadGuard<'_, Inner> {

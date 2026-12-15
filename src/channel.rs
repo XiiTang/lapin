@@ -730,10 +730,27 @@ impl Channel {
         trace!(channel=%self.id, "send_frames");
         let (promise, resolver) = Promise::new(ctx);
         {
-            let _generation = self
-                .status
-                .guard_generation(self.expected_generation)
-                .inspect_err(|e| self.internal_rpc.set_connection_error(e.clone()))?;
+            let _admission = match self.status.guard_publish(self.expected_generation) {
+                Ok(guard) => guard,
+                Err(error) if matches!(error.kind(), ErrorKind::StaleGeneration) => {
+                    self.internal_rpc.set_connection_error(error.clone());
+                    return Err(error);
+                }
+                Err(error) => {
+                    // A publisher can register after the final confirm drain.
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::InvalidChannelState(
+                            ChannelState::Closed | ChannelState::Error,
+                            _
+                        )
+                    ) {
+                        self.error_publisher_confirms(error.clone());
+                    }
+                    resolver.reject(error);
+                    return Ok(promise);
+                }
+            };
             resolver.observe_dispatch();
             self.frames.push_frames(self.id, frames, resolver);
         }
@@ -1039,7 +1056,15 @@ impl Channel {
     }
 
     fn before_channel_close(&self) {
-        self.set_closing(None);
+        self.start_channel_close(None);
+    }
+
+    fn start_channel_close(&self, error: Option<Error>) {
+        self.set_closing(error.clone());
+        self.frames.retire_paused(
+            self.id,
+            error.unwrap_or_else(|| self.status.state_error("channel.close")),
+        );
     }
 
     fn on_channel_close_ok_sent(&self, error: Option<Error>) {
@@ -1426,8 +1451,12 @@ impl Channel {
     }
 
     fn on_channel_flow_received(&self, method: protocol::channel::Flow) -> Result<()> {
-        self.status.set_send_flow(method.active);
-        self.frames.set_flow(self.id, method.active);
+        // A crossing Flow cannot restore a pause after Close retires it.
+        if !self.status.set_send_flow(method.active, || {
+            self.frames.set_flow(self.id, method.active)
+        }) {
+            return Ok(());
+        }
         self.events_sender.send_flow(method.active);
         self.wake();
         let channel = self.clone();
@@ -1464,15 +1493,7 @@ impl Channel {
                 Error::from(ErrorKind::ProtocolError(error))
             }).map_err(|error| info!(channel=%self.id, code_to_error=%error, "Channel closed with a non-error code")).ok()
             .map(|error| error.with_remote_close(Some(close)));
-        self.set_closing(error.clone());
-        // A closed channel cannot resume a paused publication. Retire it
-        // before queuing CloseOk, which otherwise waits behind it forever.
-        self.frames.retire_paused(
-            self.id,
-            error
-                .clone()
-                .unwrap_or_else(|| self.status.state_error("channel.close received")),
-        );
+        self.start_channel_close(error.clone());
         let channel = self.clone();
         self.internal_rpc
             .spawn_peer_reply(async move { channel.channel_close_ok(error).await });

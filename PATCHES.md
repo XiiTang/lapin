@@ -2005,23 +2005,43 @@ ordinary receivers keep their existing behavior. The split publish test in
 `src/channel/completion_tests.rs` holds flow off through a write failure
 and completes a separate write before dispatch returns.
 
-## Channel flow and peer close on 4.13.0
+## Channel flow and close on 4.13.0
 
-Boundless `src/protocols/amqp/publish.rs` waits for a write receipt and
-a separate confirmation. The peer can pause a channel with Channel.Flow,
-then close it while a publish is deferred. In 4.13.0 the required CloseOk
-queues behind that publish. The closed channel cannot resume it. Neither
-the write nor the close can finish through that queue.
+Boundless `src/protocols/amqp/completion.rs` sends Close to interrupt a
+publication. `src/protocols/amqp/publish.rs` waits for separate write and
+confirmation receipts. Upstream queues both local Close and the required
+peer CloseOk behind a paused publish. Neither can finish without a resume.
+Even with no publish, a local close leaves the pause on the wire number,
+so its next channel can wait forever for a resume the peer never owes.
 
-Keep the release's per-channel flow queues, ordering and FlowOk exception.
-In `Channel::on_channel_close_received`, retire that paused channel's frames
-with the peer error before admitting CloseOk. Use the channel state error for
-a normal close. The other channels keep their queues. Existing channel and
-connection teardown still reject unresolved receipts. No new timeout,
-cancellation or retry path. The TCP peer in
-`connection_retry::peer_close_retires_paused_publish_and_receives_close_ok`
-waits for FlowOk(false) and an admitted publish, sends Close, checks CloseOk
-and completes a normal connection close. It also checks the publish error.
+The first peer-close patch cleared the pause before queuing CloseOk.
+A publisher already past the initial state check could then enqueue in
+that gap. Both publish entries now hold the channel state read lock from
+their final check through enqueue. Closing takes the write lock first,
+so a publication either enters before retirement or fails its write.
+A confirmation registered after the final drain also receives the end.
+Generation mismatch still fails the connection.
+
+Both close paths retire deferred work and flow state before sending the
+close method. Reject queued writes with the peer error or the local channel
+state error. Keep FlowOk and finish content whose method has started.
+Discard a crossing Flow after Close as AMQP 0-9-1 requires. Other channels,
+close handshakes, cancellation, timeouts and reconnect policy stay unchanged.
+
+The TCP tests in `connection_retry` wait for FlowOk(false) and exercise
+the following paths without a resume.
+
+- `peer_close_retires_paused_publish_and_receives_close_ok` checks the peer
+  error on both receipts and the required CloseOk.
+- `local_close_retires_paused_publish_and_keeps_sibling_writable` checks
+  Close, a crossing Flow, CloseOk, both receipts and a sibling publish.
+- `locally_closed_paused_channel_number_can_publish_again` reopens the
+  only channel number and verifies the new body on the wire.
+- `paused_publish_racing_peer_close_cannot_precede_close_ok` resumes the
+  publisher after retirement and holds CloseOk until admission returns.
+
+`frames::tests::paused_close_keeps_content_only_for_a_started_publish`
+checks the boundary between queued and started content.
 
 ### Reapplying the existing patches
 

@@ -228,9 +228,32 @@ impl Frames {
 
     pub(crate) fn retire_paused(&self, channel: ChannelId, error: Error) {
         let mut inner = self.lock_inner();
-        if inner.paused_channels.contains(&channel) {
-            inner.drop_frames_for_channel(channel, error);
+        if !inner.paused_channels.remove(&channel) {
+            return;
         }
+        inner.blocked_channels.remove(&channel);
+        if let Some(deferred) = inner.deferred_frames.remove(&channel) {
+            for frame in deferred {
+                frame.reject(error.clone());
+            }
+        }
+        // A pause can also precede the first pop of a queued publish.
+        // Retire later commands with it. Leave FlowOk and the remaining
+        // content of an already started publish ahead of Close.
+        if inner.retry_frames.iter().any(|frame| {
+            matches!(&**frame, AMQPFrame::Method(id, AMQPClass::Basic(AMQPMethod::Publish(_))) if *id == channel)
+        }) {
+            Inner::drop_pending_frames_for_channel(channel, &mut inner.retry_frames, error.clone());
+            Inner::drop_pending_frames_for_channel(channel, &mut inner.publish_frames, error.clone());
+        }
+        inner.frames.retain(|frame| {
+            if frame.channel_id() == channel && !frame.is_channel_flow_control() {
+                frame.reject(error.clone());
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub(crate) fn drop_frames_for_channel(&self, channel_id: ChannelId, error: Error) {
@@ -875,6 +898,38 @@ mod tests {
                 &*frames.pop().unwrap(),
                 AMQPFrame::Method(1, AMQPClass::Basic(AMQPMethod::Publish(_)))
             ));
+        }
+    }
+
+    #[test]
+    fn paused_close_keeps_content_only_for_a_started_publish() {
+        for started in [false, true] {
+            let frames = Frames::default();
+            let (_, resolver) = Promise::new("publish");
+            frames.push_frames(
+                1,
+                vec![
+                    publish(1).1,
+                    AMQPFrame::Header(
+                        1,
+                        amq_protocol::frame::AMQPContentHeader {
+                            class_id: 60,
+                            body_size: 0,
+                            properties: crate::BasicProperties::default(),
+                        },
+                    ),
+                ],
+                resolver,
+            );
+            if started {
+                assert!(frames.pop().is_some());
+            }
+            frames.set_flow(1, false);
+            frames.retire_paused(1, std::io::Error::other("closed").into());
+            if started {
+                assert!(matches!(&*frames.pop().unwrap(), AMQPFrame::Header(1, _)));
+            }
+            assert!(!frames.has_pending());
         }
     }
 
