@@ -93,11 +93,11 @@ impl ConnectionStatus {
     /// selected while the frame that raised it is dispatched (and applied
     /// later on the RPC worker), or an error applied before the transition
     /// into [`ConnectionState::Error`]. The selected error is available even
-    /// when a full event queue omits its notification. Native completions
-    /// still pending when the end is applied
-    /// are answered with it; a write the socket accepts between selection
-    /// and application completes as written. No frame is dispatched once it
-    /// is selected.
+    /// when a full event queue omits its notification. Pending completions use
+    /// this error, except that a handshake held by the authentication guard
+    /// can report `ConnectionAborted` on teardown. A write accepted by the
+    /// socket between selection and application completes as written. No
+    /// frame is dispatched after selection.
     #[must_use]
     pub fn error(&self) -> Option<Error> {
         self.read().error.clone()

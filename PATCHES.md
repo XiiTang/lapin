@@ -33,9 +33,8 @@ transactions and recovery engine remain the only protocol implementation.
   for the I/O thread and owned resources. Wakeup notifications coalesce in one slot.
 - ReceiveLimits checks advertised frame/body sizes before body allocation and
   reserves aggregate message bytes/count until Delivery/Get/Return values drop.
-  A body without room, or an event that finds the bounded event queue full,
-  pauses reading until room returns; an Error event and the internal RPC queue
-  still fail closed on overflow.
+  A body or ordinary event without room pauses reading. A full event queue
+  can omit an Error notice. Internal RPC queue overflow still fails closed.
 - Boundless disables Registry collection with `with_topology_collection(false)`;
   its journal owns structural restoration. Consumer payload queues retain native
   delivery reservations. Upstream automatic recovery remains opt-in and unchanged.
@@ -1426,8 +1425,8 @@ it holds one item that has no room:
   `can_parse` are false while it is occupied, so nothing else from the peer
   arrives behind it. Its handler (Blocked, Unblocked, Flow and its FlowOk) has
   already run once. `EventStream::poll_next` moves it into the room a dequeue
-  made. An `Error` event is never held: it keeps the overflow path, since it is
-  the connection's end.
+  made. A full queue can omit an `Error` copy. The selected connection error
+  remains available through `ConnectionStatus::error()`.
 - **Wakes.** A dropped `Reservation` wakes the I/O loop through the
   `SocketStateHandle` the budget is bound to in `IoLoop::new`, only when a
   header waits; moving the held event in wakes it through the
@@ -1464,7 +1463,7 @@ Regression evidence (macOS arm64):
   (70 Unblocked events and a Channel.OpenOk: the 65th is held, and every
   event, then the OpenOk, arrives once the listener reads),
   `limits::tests::a_body_without_room_waits_and_the_release_wakes_the_reader`,
-  `events::tests::a_full_event_queue_holds_one_event_and_overflows_only_an_error`
+  `events::tests::a_full_event_queue_holds_one_ordinary_event_and_omits_the_error_copy`
   and `heartbeat::tests::a_paused_read_skips_the_missing_heartbeat_check_and_restarts_it_at_resume`.
   At `1fd89df` the same exchanges end the connection: Boundless's RabbitMQ
   reproduction of an unread consumer ended with `limit_exceeded {limit:
@@ -1717,14 +1716,12 @@ interval, the missing-heartbeat check and the pause rule are unchanged.
 
 ### First connection error
 
-**Reason.** A connection error is published as an event. When the event queue
-is full, `EventStream` reports `EventQueueMessages` first (Boundless #1081),
-so an embedder booking the first error event would report the overflow
-instead of the error that ended the connection.
+**Reason.** A full event queue can omit the connection error notification.
+An embedder needs the selected error independently of event delivery.
 
 **Check point.** `ConnectionStatus::error()` is the connection's selected
-end, recorded before the error event is published; [One selected end
-answers every pending waiter](#one-selected-end-answers-every-pending-waiter-review-r1-and-r2)
+end, recorded before the error event is published; [The selected connection
+end and pending replies](#the-selected-connection-end-and-pending-replies-review-r1-and-r2)
 lists where it is selected and who reads it. A new connection attempt or
 reconnect clears it.
 
@@ -1763,7 +1760,7 @@ with the raw `frame_max`. amqplib (`lib/connection.js`) and amqp091-go
 send the negotiated value; RabbitMQ's reader accepts frames up to 4,096
 (plus its framing tolerance) before Tune.
 
-### One selected end answers every pending waiter (review r1 and r2)
+### The selected connection end and pending replies (review r1 and r2)
 
 **Reason.** lapin answered a connection's waiters with whichever error each
 path held: `critical_error` passed its own transport or state error to the
@@ -1783,8 +1780,9 @@ at `InternalRPCHandle::spawn_peer_reply` (whose callers are all received-frame
 handlers), and any other error when `set_error_state` enters Error.
 `Channels::handle_frame` dispatches no frame once an end is selected
 (after its existing rejection branch), so no later peer Close reaches its
-observer. Every waiter still pending when the end is applied is answered
-with the selected end:
+observer. A handshake resolver held by the authentication guard can receive
+`ConnectionAborted` when the guard drops. The following paths use the selected
+end when rejecting pending work:
 `Channels::apply_connection_error` (handshake, pending replies, event,
 channels, consumers and confirmations), `set_connection_closed`,
 `init_connection_shutdown`, `IoLoop::critical_error` (handshake resolver,
