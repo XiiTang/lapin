@@ -238,7 +238,7 @@ impl Frames {
             }
         }
         // A pause can also precede the first pop of a queued publish.
-        // Retire later commands with it. Leave FlowOk and the remaining
+        // Retire later commands with it. Leave peer replies and the remaining
         // content of an already started publish ahead of Close.
         if inner.retry_frames.iter().any(|frame| {
             matches!(&**frame, AMQPFrame::Method(id, AMQPClass::Basic(AMQPMethod::Publish(_))) if *id == channel)
@@ -344,12 +344,13 @@ impl FrameEntry {
             &self.frame,
             AMQPFrame::Method(
                 _,
-                AMQPClass::Channel(
-                    amq_protocol::protocol::channel::AMQPMethod::Flow(_)
+                AMQPClass::Basic(AMQPMethod::CancelOk(_))
+                    | AMQPClass::Channel(
+                        amq_protocol::protocol::channel::AMQPMethod::Flow(_)
                         | amq_protocol::protocol::channel::AMQPMethod::FlowOk(_)
                         // A rejection writes Close before settling deferred work.
                         | amq_protocol::protocol::channel::AMQPMethod::Close(_)
-                )
+                    )
             )
         )
     }
@@ -900,6 +901,52 @@ mod tests {
                 &*frames.pop().unwrap(),
                 AMQPFrame::Method(1, AMQPClass::Basic(AMQPMethod::Publish(_)))
             ));
+        }
+    }
+
+    #[test]
+    fn cancel_ok_passes_a_paused_publish_and_survives_retirement() {
+        for retire_before_pop in [false, true] {
+            let frames = Frames::default();
+            frames.set_flow(1, false);
+            let (write, resolver) = Promise::new("publish");
+            frames.push_frames(1, vec![publish(1).1], resolver);
+            let (reply, resolver) = Promise::new("cancel-ok");
+            frames.push(
+                1,
+                AMQPFrame::Method(
+                    1,
+                    AMQPClass::Basic(AMQPMethod::CancelOk(basic::CancelOk {
+                        consumer_tag: "c".into(),
+                    })),
+                ),
+                Box::new(resolver.clone()),
+                None,
+                Some(resolver),
+            );
+            assert!(frames.has_ready());
+            if retire_before_pop {
+                frames.retire_paused(
+                    1,
+                    crate::ErrorKind::InvalidChannelState(
+                        crate::ChannelState::Closing,
+                        "channel.close",
+                    )
+                    .into(),
+                );
+                write.try_wait().unwrap().unwrap_err();
+            } else {
+                assert!(write.try_wait().is_none());
+            }
+            let frame = frames.pop().unwrap();
+            assert!(matches!(&*frame, AMQPFrame::Method(1,
+                AMQPClass::Basic(AMQPMethod::CancelOk(ok))) if ok.consumer_tag.as_str() == "c"));
+            frames.retry(frame);
+            let retry = frames.pop().unwrap();
+            assert!(reply.try_wait().is_none());
+            retry.sending.resolve();
+            reply.try_wait().unwrap().unwrap();
+            assert!(!frames.has_ready());
         }
     }
 

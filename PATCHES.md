@@ -2024,9 +2024,19 @@ Generation mismatch still fails the connection.
 
 Both close paths retire deferred work and flow state before sending the
 close method. Reject queued writes with the peer error or the local channel
-state error. Keep FlowOk and finish content whose method has started.
+state error. Keep FlowOk and CancelOk and finish started content.
 Discard a crossing Flow after Close as AMQP 0-9-1 requires. Other channels,
 close handshakes, cancellation, timeouts and reconnect policy stay unchanged.
+
+Upstream 4.13.0 defers Basic.CancelOk behind a paused publication.
+The peer can wait for that reply before resuming. Rejecting the queued
+reply at channel close also fails the connection through the internal RPC
+task. Boundless `src/protocols/amqp/operations.rs` needs the CancelOk write
+to progress independently of Publish and the sibling channel to stay live.
+Let the reply bypass flow while keeping Program Cancel ordered, the peer
+reply bound and actual write failures unchanged.
+`cancel_ok_passes_a_paused_publish_and_survives_retirement` checks readiness,
+retry and retirement before the first pop.
 
 The TCP tests in `connection_retry` wait for FlowOk(false) and exercise
 the following paths without a resume.
