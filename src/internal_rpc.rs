@@ -1449,7 +1449,9 @@ mod tests {
                 channels.stop_supplied_driver();
             }
             assert!(status.errored());
-            assert!(matches!(write.try_wait().unwrap().unwrap_err().kind(),
+            let failure = write.try_wait().unwrap().unwrap_err();
+            assert_eq!(failure.is_driver_stop(), !native_abort);
+            assert!(matches!(failure.kind(),
                 ErrorKind::IOError(io) if io.kind() == std::io::ErrorKind::ConnectionAborted
             ));
             assert!(received.try_recv().is_err());

@@ -22,6 +22,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone)]
 pub struct Error {
     kind: ErrorKind,
+    driver_stop: bool,
     notifier: Option<Notifier>,
     remote_close: Option<Arc<ReceivedClose>>,
 }
@@ -172,6 +173,19 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    pub(crate) fn driver_stop() -> Self {
+        Self {
+            driver_stop: true,
+            ..io::Error::from(io::ErrorKind::ConnectionAborted).into()
+        }
+    }
+
+    /// Whether stopping the supplied driver synthesized this failure.
+    #[must_use]
+    pub fn is_driver_stop(&self) -> bool {
+        self.driver_stop
+    }
+
     pub(crate) fn other<E: Into<Box<dyn error::Error + Send + Sync>>>(error: E) -> Self {
         io::Error::other(error).into()
     }
@@ -404,6 +418,7 @@ impl From<ErrorKind> for Error {
             kind,
             notifier: None,
             remote_close: None,
+            driver_stop: false,
         }
     }
 }

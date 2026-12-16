@@ -256,10 +256,7 @@ impl Channels {
         let _shutdown = self.connection_status.shutdown_guard();
         match self.connection_status.error() {
             Some(error) => self.apply_connection_error(error, true),
-            None => self.apply_connection_error(
-                std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into(),
-                false,
-            ),
+            None => self.apply_connection_error(Error::driver_stop(), false),
         }
     }
 

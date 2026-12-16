@@ -2043,6 +2043,23 @@ the following paths without a resume.
 `frames::tests::paused_close_keeps_content_only_for_a_started_publish`
 checks the boundary between queued and started content.
 
+The fork writes a protocol rejection before applying its verdict.
+Upstream 4.13.0 exempts only Flow and FlowOk from deferral. A rejected
+publisher acknowledgement on a blocked channel would therefore spend the
+write allowance without sending Close. Let Channel.Close through the same
+gate while queued writes retain the pending verdict. Keep the existing
+deadline and shutdown handling. In `connection_retry`,
+`paused_publish_allows_the_rejection_close_write` checks the 406 Close
+and both failed receipts without resuming flow.
+
+Upstream has no supplied-driver stop. For the fork's stop, keep the
+ConnectionAborted error and mark just the synthetic fallback. Boundless
+`src/protocols/amqp/mod.rs` uses `Error::is_driver_stop` to distinguish a
+deferred write retired by Disconnect from an independent socket failure.
+`a_supplied_driver_stop_releases_waiters_without_an_observed_failure`
+checks the distinction on the pending write. An already selected cause
+still wins.
+
 ### Reapplying the existing patches
 
 - Use the release's enqueue ordering for both Publish entries and its

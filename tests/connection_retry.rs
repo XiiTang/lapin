@@ -941,6 +941,7 @@ enum PausedClose {
     Local,
     Reuse,
     Race,
+    Reject,
 }
 
 #[tokio::test]
@@ -961,6 +962,11 @@ async fn locally_closed_paused_channel_number_can_publish_again() {
 #[tokio::test]
 async fn paused_publish_racing_peer_close_cannot_precede_close_ok() {
     paused_close(PausedClose::Race).await;
+}
+
+#[tokio::test]
+async fn paused_publish_allows_the_rejection_close_write() {
+    paused_close(PausedClose::Reject).await;
 }
 
 async fn paused_close(case: PausedClose) {
@@ -1029,6 +1035,23 @@ async fn paused_close(case: PausedClose) {
         send(&mut stream, Method::Flow(channel::Flow { active: false }));
         assert!(matches!(read(&mut stream), Method::FlowOk(ok) if !ok.active));
         paused.send(()).unwrap();
+        if case == PausedClose::Reject {
+            close.recv_timeout(TIMEOUT).unwrap();
+            let ack = AMQPFrame::Method(
+                1,
+                AMQPClass::Basic(basic::AMQPMethod::Ack(basic::Ack {
+                    delivery_tag: 2,
+                    multiple: false,
+                })),
+            );
+            stream
+                .write_all(&gen_frame(&ack)(Vec::new().into()).unwrap().into_inner().0)
+                .unwrap();
+            assert!(matches!(read(&mut stream), Method::Close(close) if close.reply_code == 406));
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            return;
+        }
         if matches!(case, PausedClose::Peer | PausedClose::Race) {
             close.recv_timeout(TIMEOUT).unwrap();
             send(
@@ -1135,7 +1158,7 @@ async fn paused_close(case: PausedClose) {
                 .unwrap(),
             )
         }
-        PausedClose::Local | PausedClose::Peer | PausedClose::Race => {
+        PausedClose::Local | PausedClose::Peer | PausedClose::Race | PausedClose::Reject => {
             let write = if case == PausedClose::Race {
                 race_close(channel.clone(), queued, publish).await
             } else {
@@ -1145,7 +1168,7 @@ async fn paused_close(case: PausedClose) {
                         .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
                         .is_pending()
                 );
-                if case == PausedClose::Peer {
+                if matches!(case, PausedClose::Peer | PausedClose::Reject) {
                     queued.send(()).unwrap();
                 } else {
                     channel.close(200, "done".into()).await.unwrap();
@@ -1161,6 +1184,15 @@ async fn paused_close(case: PausedClose) {
                 .unwrap()
                 .unwrap()
                 .unwrap_err();
+            if case == PausedClose::Reject {
+                for failure in [error, confirm] {
+                    assert!(
+                        matches!(failure.kind(), ErrorKind::ProtocolViolation(e) if e.get_id() == 406)
+                    );
+                }
+                server.join().unwrap();
+                return;
+            }
             if case == PausedClose::Local {
                 for failure in [error, confirm] {
                     assert!(matches!(failure.kind(), ErrorKind::InvalidChannelState(..)));

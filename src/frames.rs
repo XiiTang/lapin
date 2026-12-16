@@ -247,7 +247,7 @@ impl Frames {
             Inner::drop_pending_frames_for_channel(channel, &mut inner.publish_frames, error.clone());
         }
         inner.frames.retain(|frame| {
-            if frame.channel_id() == channel && !frame.is_channel_flow_control() {
+            if frame.channel_id() == channel && !frame.bypasses_channel_flow() {
                 frame.reject(error.clone());
                 false
             } else {
@@ -339,7 +339,7 @@ impl FrameEntry {
         Self { frame, sending }
     }
 
-    fn is_channel_flow_control(&self) -> bool {
+    fn bypasses_channel_flow(&self) -> bool {
         matches!(
             &self.frame,
             AMQPFrame::Method(
@@ -347,6 +347,8 @@ impl FrameEntry {
                 AMQPClass::Channel(
                     amq_protocol::protocol::channel::AMQPMethod::Flow(_)
                         | amq_protocol::protocol::channel::AMQPMethod::FlowOk(_)
+                        // A rejection writes Close before settling deferred work.
+                        | amq_protocol::protocol::channel::AMQPMethod::Close(_)
                 )
             )
         )
@@ -472,7 +474,7 @@ impl Inner {
                 .expect_method(method.get_amqp_class_id(), method.get_amqp_method_id());
         }
         let entry = FrameEntry::new(frame, sending);
-        if self.blocked_channels.contains(&channel_id) && !entry.is_channel_flow_control() {
+        if self.blocked_channels.contains(&channel_id) && !entry.bypasses_channel_flow() {
             self.deferred_frames
                 .entry(channel_id)
                 .or_default()
@@ -536,7 +538,7 @@ impl Inner {
                 &*frame,
                 AMQPFrame::Method(_, AMQPClass::Basic(AMQPMethod::Publish(_)))
             );
-            if !frame.is_channel_flow_control()
+            if !frame.bypasses_channel_flow()
                 && (self.blocked_channels.contains(&channel)
                     || (is_publish && self.paused_channels.contains(&channel)))
             {
@@ -555,7 +557,7 @@ impl Inner {
                 &*frame,
                 AMQPFrame::Method(_, AMQPClass::Basic(AMQPMethod::Publish(_)))
             );
-            if !frame.is_channel_flow_control()
+            if !frame.bypasses_channel_flow()
                 && (self.blocked_channels.contains(&channel)
                     || (is_publish && self.paused_channels.contains(&channel)))
             {
@@ -613,7 +615,7 @@ impl Inner {
     fn next_ready_index(&self) -> Option<usize> {
         let mut newly_blocked = HashSet::new();
         for (index, frame) in self.frames.iter().enumerate() {
-            if frame.is_channel_flow_control() {
+            if frame.bypasses_channel_flow() {
                 return Some(index);
             }
             let channel = frame.channel_id();
