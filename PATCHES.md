@@ -2007,6 +2007,8 @@ and completes a separate write before dispatch returns.
 
 ## Channel flow and close on 4.13.0
 
+[Upstream report #503](https://github.com/amqp-rs/lapin/issues/503)
+
 Boundless `src/protocols/amqp/completion.rs` sends Close to interrupt a
 publication. `src/protocols/amqp/publish.rs` waits for separate write and
 confirmation receipts. Upstream queues both local Close and the required
