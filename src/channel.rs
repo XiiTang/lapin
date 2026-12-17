@@ -848,7 +848,7 @@ impl Channel {
         written
     }
 
-    fn handle_invalid_contents(
+    pub(crate) fn handle_invalid_contents(
         &self,
         error: String,
         class_id: Identifier,
@@ -1640,7 +1640,7 @@ impl Channel {
         resolver: PromiseResolver<Option<BasicGetMessage>>,
     ) -> Result<()> {
         let class_id = method.get_amqp_class_id();
-        let killswitch = self.status.set_will_receive(class_id, DeliveryCause::Get)?;
+        let killswitch = self.status.set_will_receive(class_id, DeliveryCause::Get);
         let mut message = BasicGetMessage::new(
             self.id,
             method.delivery_tag,
@@ -1711,7 +1711,7 @@ impl Channel {
         let killswitch = self.status.set_will_receive(
             class_id,
             DeliveryCause::Consume(consumer.clone().map(Box::new)),
-        )?;
+        );
         if let Some(consumer) = consumer {
             let mut delivery = Delivery::new(
                 self.id,
@@ -1827,7 +1827,7 @@ impl Channel {
         let class_id = method.get_amqp_class_id();
         let killswitch = self
             .status
-            .set_will_receive(class_id, DeliveryCause::Return)?;
+            .set_will_receive(class_id, DeliveryCause::Return);
         self.returned_messages
             .start_new_delivery(BasicReturnMessage::new(
                 method.exchange,

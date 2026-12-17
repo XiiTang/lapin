@@ -246,7 +246,9 @@ async fn remote_channel_close_keeps_normal_cancellation_and_all_error_facts() {
                 )))
                 .unwrap();
             let mut consumer = consume.await.unwrap();
-            let get = partial_get(&channel);
+            let get = channel
+                .basic_get_completion("queue".into(), BasicGetOptions::default())
+                .unwrap();
             let queue = channel
                 .queue_declare_completion(
                     "queue".into(),
@@ -278,7 +280,7 @@ async fn remote_channel_close_keeps_normal_cancellation_and_all_error_facts() {
             if !known {
                 assert!(matches!(
                     error.kind(),
-                    ErrorKind::InvalidChannelState(ChannelState::Closing, "channel closing")
+                    ErrorKind::InvalidChannelState(ChannelState::Closing, _)
                 ));
             }
             check(&queue.await.unwrap_err(), &expected);
@@ -679,4 +681,80 @@ async fn first_received_close_envelope_is_retained_by_status_and_error() {
         error.clone().remote_close_context().unwrap()
     ));
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn confirmation_cannot_interrupt_a_return() {
+    use basic::AMQPMethod as Method;
+    for mid_body in [false, true] {
+        for nack in [false, true] {
+            let fixture = Fixture::new();
+            let channel = fixture.channel();
+            channel.status().set_confirm();
+            let (send, recv) = tokio::sync::oneshot::channel();
+            let write = channel
+                .basic_publish_split_completion(
+                    "".into(),
+                    "a".into(),
+                    crate::options::BasicPublishOptions {
+                        mandatory: true,
+                        ..Default::default()
+                    },
+                    b"aa",
+                    BasicProperties::default(),
+                    move |result| {
+                        let _ = send.send(result);
+                    },
+                )
+                .unwrap();
+            while let Some(frame) = fixture.frames.pop() {
+                frame.into_serialized_frame(1).1.resolve();
+            }
+            write.await.unwrap();
+            let receive = |m| {
+                fixture
+                    .channels
+                    .receive_method(channel.id(), AMQPClass::Basic(m))
+            };
+            receive(Method::Return(basic::Return {
+                reply_code: 312,
+                reply_text: "NO_ROUTE".into(),
+                exchange: "".into(),
+                routing_key: "a".into(),
+            }))
+            .unwrap();
+            if mid_body {
+                channel
+                    .handle_content_header_frame(60, 2, BasicProperties::default())
+                    .unwrap();
+                channel.handle_body_frame(b"a".to_vec()).unwrap();
+            }
+            let confirm = if nack {
+                Method::Nack(basic::Nack {
+                    delivery_tag: 1,
+                    multiple: false,
+                    requeue: false,
+                })
+            } else {
+                Method::Ack(basic::Ack {
+                    delivery_tag: 1,
+                    multiple: false,
+                })
+            };
+            let error = receive(confirm).unwrap_err();
+            assert!(matches!(error.kind(),ErrorKind::ProtocolViolation(e) if e.get_id()==505));
+            let close = loop {
+                if let Some(frame) = fixture.frames.pop() {
+                    break frame;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert!(
+                matches!(&*close,AMQPFrame::Method(0,AMQPClass::Connection(connection::AMQPMethod::Close(c))) if c.reply_code==505)
+            );
+            close.into_serialized_frame(1).1.resolve();
+            assert!(recv.await.unwrap().is_err());
+            fixture.stop().await;
+        }
+    }
 }

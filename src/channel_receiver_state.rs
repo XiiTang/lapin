@@ -3,19 +3,18 @@ use crate::{
     consumer::Consumer,
     types::{ChannelId, Identifier, PayloadSize},
 };
-use std::collections::VecDeque;
 
 #[derive(Debug, Default)]
-pub(crate) struct ChannelReceiverStates(VecDeque<ChannelReceiverState>);
+pub(crate) struct ChannelReceiverStates(Option<ChannelReceiverState>);
 
 impl ChannelReceiverStates {
     #[cfg(test)]
     pub(crate) fn receiver_state(&self) -> ChannelReceiverState {
-        self.0.front().unwrap().clone()
+        self.0.as_ref().unwrap().clone()
     }
 
     pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {
-        self.0.front().is_some_and(|state| match state {
+        self.0.as_ref().is_some_and(|state| match state {
             ChannelReceiverState::WillReceiveContent(class, delivery) => {
                 *class == class_id && delivery.retains_content()
             }
@@ -24,22 +23,18 @@ impl ChannelReceiverStates {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.0.clear()
+        self.0 = None
     }
 
-    pub(crate) fn set_will_receive(
-        &mut self,
-        class_id: Identifier,
-        delivery_cause: DeliveryCause,
-    ) -> Result<()> {
-        if !self.0.is_empty() {
-            return Err(std::io::Error::other("Interleaved AMQP content methods").into());
-        }
-        self.0.push_back(ChannelReceiverState::WillReceiveContent(
+    pub(crate) fn set_will_receive(&mut self, class_id: Identifier, delivery_cause: DeliveryCause) {
+        self.0 = Some(ChannelReceiverState::WillReceiveContent(
             class_id,
             delivery_cause,
         ));
-        Ok(())
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        self.0.is_some()
     }
 
     pub(crate) fn set_content_length<
@@ -57,12 +52,12 @@ impl ChannelReceiverStates {
         confirm_mode: bool,
     ) -> Result<()> {
         if let Some(ChannelReceiverState::WillReceiveContent(expected_class_id, delivery_cause)) =
-            self.0.pop_front()
+            self.0.take()
         {
             if expected_class_id == class_id {
                 handler(&delivery_cause, confirm_mode)?;
                 if length > 0 {
-                    self.0.push_front(ChannelReceiverState::ReceivingContent(
+                    self.0 = Some(ChannelReceiverState::ReceivingContent(
                         delivery_cause,
                         length,
                     ));
@@ -91,13 +86,11 @@ impl ChannelReceiverStates {
         error_handler: OnError,
         confirm_mode: bool,
     ) -> Result<()> {
-        if let Some(ChannelReceiverState::ReceivingContent(delivery_cause, len)) =
-            self.0.pop_front()
-        {
+        if let Some(ChannelReceiverState::ReceivingContent(delivery_cause, len)) = self.0.take() {
             if let Some(remaining) = len.checked_sub(length) {
                 handler(&delivery_cause, remaining, confirm_mode);
                 if remaining > 0 {
-                    self.0.push_front(ChannelReceiverState::ReceivingContent(
+                    self.0 = Some(ChannelReceiverState::ReceivingContent(
                         delivery_cause,
                         remaining,
                     ));

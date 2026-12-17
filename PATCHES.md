@@ -2130,3 +2130,17 @@ event enqueue. Boundless `src/protocols/amqp/{mod,output,program}.rs`
 exposes it on Flow and the Channel and TxChannel grants. Read events
 after wire-number reuse and match each to its original grant. Preserve
 connection-wide Blocked and Unblocked events.
+
+### Reject methods during incomplete content (#2507)
+
+Upstream dispatches Ack while Basic.Return A still awaits its header or
+body. A resolves without a return. When A's content finishes, the next
+publication B can receive A's message. Boundless `src/protocols/amqp/publish.rs`
+retains the pair that lapin supplies. This misdelivery qualifies for the
+approved fork repair.
+
+Check the channel's receive state before dispatching a method. Use the
+existing Connection.Close(505) write and shutdown path for incomplete
+content. Exercise Ack and Nack before the header and mid-body. Neither
+publication may receive a false result. A sibling RPC can finish during
+legal content assembly, but the connection exception ends both channels.

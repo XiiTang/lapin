@@ -195,12 +195,16 @@ impl ChannelStatus {
         &self,
         class_id: Identifier,
         delivery_cause: DeliveryCause,
-    ) -> Result<KillSwitch> {
+    ) -> KillSwitch {
         let mut inner = self.write();
         inner
             .receiver_state
-            .set_will_receive(class_id, delivery_cause)?;
-        Ok(inner.killswitch.clone())
+            .set_will_receive(class_id, delivery_cause);
+        inner.killswitch.clone()
+    }
+
+    pub(crate) fn pending_content(&self) -> bool {
+        self.read().receiver_state.pending()
     }
 
     pub(crate) fn retains_content(&self, class_id: Identifier) -> bool {

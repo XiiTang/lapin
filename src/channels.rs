@@ -144,6 +144,13 @@ impl Channels {
             self.channel0.receive_method(method)
         } else {
             if let Some(channel) = self.get(id) {
+                if channel.status().pending_content() {
+                    return channel.handle_invalid_contents(
+                        format!("method during unfinished content on channel {id}"),
+                        method.get_amqp_class_id(),
+                        method.get_amqp_method_id(),
+                    );
+                }
                 return channel.receive_method(method);
             }
             // Routing can reject a Close before a generated receiver is reached.
