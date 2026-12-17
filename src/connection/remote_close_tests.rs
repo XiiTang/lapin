@@ -758,3 +758,39 @@ async fn confirmation_cannot_interrupt_a_return() {
         }
     }
 }
+
+#[tokio::test]
+async fn consume_ok_must_match_and_be_vacant() {
+    for (requested, returned) in [("b", "a"), ("b", "c"), ("", "a")] {
+        let fixture = Fixture::new();
+        let channel = fixture.channel();
+        let consume = |tag: &str| {
+            channel
+                .basic_consume_completion(
+                    "queue".into(),
+                    tag.into(),
+                    BasicConsumeOptions::default(),
+                    FieldTable::default(),
+                )
+                .unwrap()
+        };
+        let answer = |tag: &str| {
+            fixture.channels.receive_method(
+                channel.id(),
+                AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+                    consumer_tag: tag.into(),
+                })),
+            )
+        };
+        let first = consume("a");
+        answer("a").unwrap();
+        let original = first.await.unwrap();
+        let pending = consume(requested);
+        assert!(answer(returned).is_err());
+        assert!(
+            matches!(pending.await.unwrap_err().kind(),ErrorKind::ProtocolViolation(e) if e.get_id()==505)
+        );
+        assert_eq!(original.tag().as_str(), "a");
+        fixture.stop().await;
+    }
+}

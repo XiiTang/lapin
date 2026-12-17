@@ -472,7 +472,9 @@ impl Channel {
 
     #[cfg(test)]
     pub(crate) fn register_consumer(&self, tag: ShortString, consumer: Consumer) {
-        self.consumers.register(tag, consumer, None, None);
+        self.consumers
+            .register(tag, None, || consumer, None, None)
+            .expect("fixture registers distinct consumer tags");
     }
 
     /// Refuses a method whose whole frame would exceed the connection's
@@ -1683,24 +1685,45 @@ impl Channel {
         options: BasicConsumeOptions,
         arguments: FieldTable,
         original: Option<Consumer>,
-        (slot, retirement): (crate::limits::ConsumerSlot, crate::consumer::Retirement),
+        (slot, retirement, requested): (
+            crate::limits::ConsumerSlot,
+            crate::consumer::Retirement,
+            ShortString,
+        ),
     ) -> Result<()> {
-        let consumer = original.unwrap_or_else(|| {
-            Consumer::new(
+        let registered = if requested.as_str().is_empty() || requested == method.consumer_tag {
+            self.consumers.register(
                 method.consumer_tag.clone(),
-                self.internal_rpc.clone(),
-                channel_closer,
-                queue,
-                options,
-                arguments,
+                original,
+                || {
+                    Consumer::new(
+                        method.consumer_tag.clone(),
+                        self.internal_rpc.clone(),
+                        channel_closer,
+                        queue,
+                        options,
+                        arguments,
+                    )
+                },
+                Some(slot),
+                retirement,
             )
-        });
-        self.consumers.register(
-            method.consumer_tag,
-            consumer.clone(),
-            Some(slot),
-            retirement,
-        );
+        } else {
+            None
+        };
+        let Some(consumer) = registered else {
+            let error = Error::from(ErrorKind::ProtocolViolation(AMQPError::new(
+                AMQPHardError::UNEXPECTEDFRAME.into(),
+                "unexpected basic.consume-ok tag".into(),
+            )));
+            resolver.reject(error.clone());
+            return self.reject_frame_error(
+                0,
+                error,
+                method.get_amqp_class_id(),
+                method.get_amqp_method_id(),
+            );
+        };
         resolver.resolve(consumer);
         Ok(())
     }

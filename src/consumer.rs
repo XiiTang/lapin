@@ -686,12 +686,15 @@ mod test {
         let register = |live| {
             let consumer = create_consumer("tag", "q");
             let (answer, rx) = std::sync::mpsc::channel();
-            registry.register(
-                consumer.tag(),
-                consumer.clone(),
-                None,
-                Some(Box::new(Receipt { live, answer })),
-            );
+            registry
+                .register(
+                    consumer.tag(),
+                    None,
+                    || consumer.clone(),
+                    None,
+                    Some(Box::new(Receipt { live, answer })),
+                )
+                .unwrap();
             (consumer, rx)
         };
         let (consumer, rx) = register(false);

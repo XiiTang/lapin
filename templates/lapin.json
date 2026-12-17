@@ -522,8 +522,8 @@
           },
           {
             "name": "slot",
-            "type": "(crate::limits::ConsumerSlot, crate::consumer::Retirement)",
-            "provider": "(slot, retirement)"
+            "type": "(crate::limits::ConsumerSlot, crate::consumer::Retirement, ShortString)",
+            "provider": "(slot, retirement, consumer_tag.clone())"
           }
         ],
         "admission_hook": "let slot = self.configuration.consumer_slots.acquire()?;",

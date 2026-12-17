@@ -44,21 +44,25 @@ impl Consumers {
     pub(crate) fn register(
         &self,
         tag: ShortString,
-        consumer: Consumer,
+        original: Option<Consumer>,
+        create: impl FnOnce() -> Consumer,
         slot: Option<ConsumerSlot>,
         retirement: Retirement,
-    ) {
+    ) -> Option<Consumer> {
         let mut entries = self.write();
-        if let Some(mut old) = entries.insert(
-            tag,
-            Registered {
-                consumer,
-                _slot: slot,
-                retirement,
-            },
-        ) {
-            old.retire(Err(ErrorKind::StaleGeneration.into()));
-        }
+        use std::collections::hash_map::Entry;
+        let entry = match entries.entry(tag) {
+            Entry::Vacant(entry) => entry,
+            // Recovery may redeclare the very same consumer on the restored channel.
+            Entry::Occupied(entry) => return original.filter(|c| *c == entry.get().consumer),
+        };
+        let consumer = original.unwrap_or_else(create);
+        entry.insert(Registered {
+            consumer: consumer.clone(),
+            _slot: slot,
+            retirement,
+        });
+        Some(consumer)
     }
 
     pub(crate) fn deregister<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)

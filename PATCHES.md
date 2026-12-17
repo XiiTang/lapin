@@ -2144,3 +2144,18 @@ existing Connection.Close(505) write and shutdown path for incomplete
 content. Exercise Ack and Nack before the header and mid-body. Neither
 publication may receive a false result. A sibling RPC can finish during
 legal content assembly, but the connection exception ends both channels.
+
+### Protect active consumer registrations (#2517)
+
+Upstream accepts ConsumeOk(a) for a request naming b and replaces the
+registration for a. The fork also retires the displaced consumer.
+Deliver(a) then goes to b's Reply in Boundless `src/protocols/amqp/pump.rs`.
+This misdelivery qualifies for the approved fork repair.
+
+Keep the requested tag in the pending Consume. Require an explicit tag
+to match and insert only into a vacant registry entry under the lock.
+Recovery may reuse an occupied entry only for the same consumer object.
+The upstream recovery test checks delivery to that original consumer.
+Fail the pending Consume once through the protocol rejection path.
+Exercise a mismatched unused tag, a live tag and a generated tag colliding
+with a live one. Check that no delivery reaches the wrong Reply.

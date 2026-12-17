@@ -225,7 +225,11 @@ pub(crate) enum Reply {
         BasicConsumeOptions,
         FieldTable,
         Option<Consumer>,
-        (crate::limits::ConsumerSlot, crate::consumer::Retirement),
+        (
+            crate::limits::ConsumerSlot,
+            crate::consumer::Retirement,
+            ShortString,
+        ),
     ),
     BasicCancelOk(PromiseResolver<()>, ShortString, Option<Consumer>),
     BasicGetOk(PromiseResolver<Option<BasicGetMessage>>),
@@ -534,7 +538,7 @@ impl Channel {
             options,
             creation_arguments,
             original,
-            (slot, retirement),
+            (slot, retirement, consumer_tag.clone()),
         );
         let nowait_reply = nowait.then(|| protocol::basic::ConsumeOk {
             consumer_tag: consumer_tag.clone(),
