@@ -73,6 +73,10 @@ impl Consumers {
         }
     }
 
+    pub(crate) fn contains(&self, tag: &str) -> bool {
+        self.read().contains_key(tag)
+    }
+
     pub(crate) fn get(&self, tag: &ShortString) -> Option<Consumer> {
         self.read().get(tag).map(|entry| entry.consumer.clone())
     }

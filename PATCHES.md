@@ -2111,3 +2111,12 @@ Propagate serialization failure through measurement and admission before
 queuing frames. Boundless `src/protocols/amqp/completion.rs` relies on
 actual measured sizes. Exercise native admission with an unencodable
 table and check that no frame or confirmation is registered.
+
+### Expose live consumer membership (#2511)
+
+Boundless can finish a Reply before cancellation completes or drain one
+after deregistration. A second Consume with the same active tag can cost
+the connection. Expose a read-only query on the channel's existing
+registry for `src/protocols/amqp/completion.rs`. Keep admission policy in
+Boundless. Check that the duplicate sends nothing, the original consumer
+still receives deliveries and the tag can be reused after retirement.

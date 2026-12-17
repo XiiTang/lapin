@@ -164,6 +164,12 @@ impl Channel {
         c
     }
 
+    /// Whether a consumer with this tag is still registered on this channel.
+    #[must_use]
+    pub fn has_consumer(&self, tag: &str) -> bool {
+        self.consumers.contains(tag)
+    }
+
     /// Return a snapshot of the current channel state.
     #[must_use]
     pub fn status(&self) -> &ChannelStatus {

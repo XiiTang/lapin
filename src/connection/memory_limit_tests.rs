@@ -751,6 +751,7 @@ async fn consumer_slots_bound_registered_consumers_and_follow_deregistration() {
         kept.push(ends(consume(format!("c{n}"))).await.unwrap());
     }
     assert_eq!(slots.used(), 256);
+    assert!(channel.has_consumer("c0"));
     let refused = consume("over".into()).await.unwrap_err();
     assert_outbound(&refused, OutboundLimit::Consumers, 256, 257);
     for n in 0..256 {
@@ -761,6 +762,7 @@ async fn consumer_slots_bound_registered_consumers_and_follow_deregistration() {
         .await
         .unwrap();
     assert!(matches!(seen.recv().await.unwrap(), Seen::Cancel(tag) if tag == "c0"));
+    assert!(!channel.has_consumer("c0"));
     kept.push(ends(consume("after-cancel".into())).await.unwrap());
     assert!(matches!(seen.recv().await.unwrap(), Seen::Consume(tag) if tag == "after-cancel"));
     // A peer Basic.Cancel returns it too.
