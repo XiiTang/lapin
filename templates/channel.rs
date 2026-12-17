@@ -93,7 +93,9 @@ impl Channel {
     self.admit_publish(&exchange, &routing_key, options, &properties)?;
     let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
     {{/if ~}}
-    {{#if method.metadata.start_hook ~}}
+    {{#if method.metadata.split_completion ~}}
+    let start_hook_res = self.before_basic_publish(options)?;
+    {{else if method.metadata.start_hook ~}}
     {{#if method.metadata.start_hook.returns ~}}let start_hook_res = {{/if ~}}self.before_{{snake class.name false}}_{{snake method.name false}}({{#if method.metadata.start_hook.params ~}}{{#each method.metadata.start_hook.params as |param| ~}}{{#unless @first ~}}, {{/unless ~}}{{param}}{{/each ~}}{{/if ~}});
     {{/if ~}}
 
@@ -198,7 +200,7 @@ impl Channel {
     }
     self.admit_publish(&exchange, &routing_key, options, &properties)?;
     let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
-    drop(self.before_basic_publish()
+    drop(self.before_basic_publish(options)?
       .unwrap_or_else(|| PublisherConfirm::not_requested(self.returned_messages.clone()))
       .into_completion()
       .with_sink(confirmed));

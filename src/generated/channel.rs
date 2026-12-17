@@ -752,7 +752,7 @@ impl Channel {
 
         self.admit_publish(&exchange, &routing_key, options, &properties)?;
         let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let start_hook_res = self.before_basic_publish();
+        let start_hook_res = self.before_basic_publish(options)?;
         let BasicPublishOptions {
             mandatory,
             immediate,
@@ -796,7 +796,7 @@ impl Channel {
         self.admit_publish(&exchange, &routing_key, options, &properties)?;
         let _guard = self.publish_lock.lock().unwrap_or_else(|e| e.into_inner());
         drop(
-            self.before_basic_publish()
+            self.before_basic_publish(options)?
                 .unwrap_or_else(|| PublisherConfirm::not_requested(self.returned_messages.clone()))
                 .into_completion()
                 .with_sink(confirmed),

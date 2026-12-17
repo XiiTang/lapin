@@ -130,8 +130,11 @@ fn confirm_completion_keeps_ack_nack_returned_message_and_error() {
         for outcome in 0..3 {
             let (channel, _rpc) = channel(crate::ConnectionProperties::default());
             let (send, recv) = mpsc::channel();
+            channel.status.set_confirm();
             let completion = channel
-                .register_publisher_confirm()
+                .acknowledgements
+                .register_pending(true)
+                .unwrap()
                 .into_completion()
                 .with_sink(move |result| send.send(result).unwrap());
             let reply = || {
@@ -305,7 +308,10 @@ fn split_publish_keeps_confirm_on_write_failure() {
                         .basic_publish_split_completion(
                             "".into(),
                             "missing".into(),
-                            BasicPublishOptions::default(),
+                            BasicPublishOptions {
+                                mandatory: returned,
+                                ..Default::default()
+                            },
                             b"body",
                             BasicProperties::default(),
                             move |value| {
@@ -477,4 +483,88 @@ async fn split_publish_generation_refusal_retires_its_confirm_registration() {
     ));
     assert!(frames.pop().is_none());
     handle.task_scope.stop();
+}
+
+#[test]
+fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
+    use protocol::basic::{self, AMQPMethod as Method};
+    for multiple in [false, true] {
+        for nack in [false, true] {
+            for all in [false, true] {
+                if all && !multiple {
+                    continue;
+                }
+                let (channel, _rpc) = channel(crate::ConnectionProperties::default());
+                channel.status.set_confirm();
+                let publish = |mandatory, key: &'static str| {
+                    let (send, recv) = mpsc::channel();
+                    let write = channel
+                        .basic_publish_split_completion(
+                            "".into(),
+                            key.into(),
+                            BasicPublishOptions {
+                                mandatory,
+                                ..Default::default()
+                            },
+                            key.as_bytes(),
+                            BasicProperties::default(),
+                            move |result| send.send(result).unwrap(),
+                        )
+                        .unwrap();
+                    while let Some(frame) = channel.frames.pop() {
+                        frame.into_serialized_frame(1).1.resolve();
+                    }
+                    drop(write);
+                    recv
+                };
+                let a = publish(false, "aa");
+                let b = publish(true, "bb");
+                assert!(channel.return_pending());
+                let receive = |m| channel.receive_method(AMQPClass::Basic(m)).unwrap();
+                receive(Method::Return(basic::Return {
+                    reply_code: 312,
+                    reply_text: "NO_ROUTE".into(),
+                    exchange: "".into(),
+                    routing_key: "bb".into(),
+                }));
+                channel
+                    .handle_content_header_frame(60, 2, BasicProperties::default())
+                    .unwrap();
+                channel.handle_body_frame(b"bb".to_vec()).unwrap();
+                let confirm = |delivery_tag| {
+                    receive(if nack {
+                        Method::Nack(basic::Nack {
+                            delivery_tag,
+                            multiple,
+                            requeue: false,
+                        })
+                    } else {
+                        Method::Ack(basic::Ack {
+                            delivery_tag,
+                            multiple,
+                        })
+                    })
+                };
+                if !multiple {
+                    confirm(1);
+                    assert!(channel.return_pending());
+                }
+                confirm(if all { 0 } else { 2 });
+                assert!(!channel.return_pending());
+                let message = |confirmation| match confirmation {
+                    Confirmation::Ack(message) if !nack => message,
+                    Confirmation::Nack(message) if nack => message,
+                    _ => panic!("wrong confirmation"),
+                };
+                assert!(message(a.try_recv().unwrap().unwrap()).is_none());
+                assert_eq!(
+                    message(b.try_recv().unwrap().unwrap())
+                        .unwrap()
+                        .delivery
+                        .data,
+                    b"bb"
+                );
+            }
+        }
+    }
 }

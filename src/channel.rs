@@ -523,7 +523,7 @@ impl Channel {
     #[cfg(test)]
     pub(crate) fn register_publisher_confirm(&self) -> PublisherConfirm {
         self.status.set_confirm();
-        self.acknowledgements.register_pending()
+        self.acknowledgements.register_pending(false).unwrap()
     }
 
     pub(crate) fn finalize_connection(&self) {
@@ -945,12 +945,23 @@ impl Channel {
         }
     }
 
-    fn before_basic_publish(&self) -> Option<PublisherConfirm> {
-        if self.status.confirm() {
-            Some(self.acknowledgements.register_pending())
-        } else {
-            None
-        }
+    /// Whether a confirming publish can still receive a Basic.Return.
+    #[must_use]
+    pub fn return_pending(&self) -> bool {
+        self.acknowledgements.return_pending()
+    }
+
+    fn before_basic_publish(
+        &self,
+        options: BasicPublishOptions,
+    ) -> Result<Option<PublisherConfirm>> {
+        self.status
+            .confirm()
+            .then(|| {
+                self.acknowledgements
+                    .register_pending(options.mandatory || options.immediate)
+            })
+            .transpose()
     }
 
     /// Cancel by wire tag, as in the ordinary lapin API.
@@ -1848,6 +1859,14 @@ impl Channel {
 
     fn on_basic_return_received(&self, method: protocol::basic::Return) -> Result<()> {
         let class_id = method.get_amqp_class_id();
+        if self.status.confirm() && (!self.return_pending() || self.returned_messages.has_return())
+        {
+            return self.handle_invalid_contents(
+                "unexpected basic.return".into(),
+                class_id,
+                method.get_amqp_method_id(),
+            );
+        }
         let killswitch = self
             .status
             .set_will_receive(class_id, DeliveryCause::Return);

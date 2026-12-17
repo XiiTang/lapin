@@ -2159,3 +2159,21 @@ The upstream recovery test checks delivery to that original consumer.
 Fail the pending Consume once through the protocol rejection path.
 Exercise a mismatched unused tag, a live tag and a generated tag colliding
 with a live one. Check that no delivery reaches the wrong Reply.
+
+### Correlate a complete return with its publication (#2522)
+
+Upstream settles a multiple Ack in tag order. Each resolver takes the
+next completed return. With routed plain A and mandatory unroutable B
+outstanding, a complete Return B followed by multiple Ack(2) gives A
+B's content and gives B a bare Ack. Both frames are legal. This separate
+misdelivery qualifies for the approved fork repair.
+
+For split publication, mark the one pending mandatory or immediate tag
+at registration. Attach its return to that entry through single and
+multiple confirmations. Boundless `src/protocols/amqp/mod.rs` checks
+availability before collecting another such Body. Settlement, failed
+admission or channel teardown releases the slot. Caller departure and
+Delivery disposal leave pending attribution intact. Keep ordinary
+publishes concurrent and unconfirmed returns available to the aggregate
+drain. Exercise both early Deliveries through `publish.rs`, including
+replay of B's body, a separate Ack for A, and reuse after settlement.
