@@ -44,6 +44,11 @@ pub(crate) enum Reply {
 
 impl Channel {
   pub(crate) fn receive_method(&self, method: AMQPClass) -> Result<()> {
+    // Close validates the sequence while capturing the received method.
+    if !matches!(&method, AMQPClass::Connection(protocol::connection::AMQPMethod::Close(_)) | AMQPClass::Channel(protocol::channel::AMQPMethod::Close(_)))
+      && let Err(error) = self.validate_method_sequence() {
+        return self.reject_frame_error(0, error, method.get_amqp_class_id(), method.get_amqp_method_id());
+    }
     match method {
       {{#each protocol.classes as |class| ~}}
       {{#each class.methods as |method| ~}}
@@ -266,12 +271,11 @@ impl Channel {
   {{else}}
     {{#if method.metadata.remote_close ~}}
     {{#if class.metadata.channel0_only ~}}
-    let validation = self.validate_channel0();
-    let rejected_channel = validation.is_err();
+    let validation = self.validate_channel0().and_then(|()| self.validate_method_sequence());
     let validation = validation.and_then(|()| if self.status.can_receive_messages() { Ok(()) } else { Err(self.status.state_error("{{class.name}}.{{method.name}}")) });
     let existing = self.connection_status.remote_close();
     {{else}}
-    let validation = if self.status.can_receive_messages() { Ok(()) } else { Err(self.status.state_error("{{class.name}}.{{method.name}}")) };
+    let validation = self.validate_method_sequence().and_then(|()| if self.status.can_receive_messages() { Ok(()) } else { Err(self.status.state_error("{{class.name}}.{{method.name}}")) });
     let existing = self.status.remote_close();
     {{/if ~}}
     let close = match existing {
@@ -296,9 +300,9 @@ impl Channel {
     let close = self.{{#if class.metadata.channel0_only ~}}connection_status{{else}}status{{/if ~}}.set_remote_close(close);
     if let Err(error) = validation {
       let error = error.with_remote_close(Some(close));
-      {{#if class.metadata.channel0_only ~}}
-      if rejected_channel { self.reject_connection_frame(&error, method.get_amqp_class_id(), method.get_amqp_method_id()); }
-      {{/if ~}}
+      if matches!(error.kind(), ErrorKind::ProtocolViolation(_)) {
+        self.reject_connection_frame(&error, method.get_amqp_class_id(), method.get_amqp_method_id());
+      }
       return Err(error);
     }
     self.on_{{snake class.name false}}_{{snake method.name false}}_received(method, close)

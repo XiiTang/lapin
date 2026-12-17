@@ -2144,6 +2144,10 @@ existing Connection.Close(505) write and shutdown path for incomplete
 content. Exercise Ack and Nack before the header and mid-body. Neither
 publication may receive a false result. A sibling RPC can finish during
 legal content assembly, but the connection exception ends both channels.
+Check the routed control channel too. Two consecutive Return methods
+there must stop a following Blocked event. Validate a Close inside its
+receiver to retain the rejected method and its observer context. Boundless
+checks the rejected Connection.Close on a channel awaiting a header.
 
 ### Protect active consumer registrations (#2517)
 
@@ -2157,6 +2161,8 @@ to match and insert only into a vacant registry entry under the lock.
 Recovery may reuse an occupied entry only for the same consumer object.
 The upstream recovery test checks delivery to that original consumer.
 Fail the pending Consume once through the protocol rejection path.
+Mark a tag mismatch as a method violation so Boundless can distinguish
+the rejected argument from an interrupted frame sequence.
 Exercise a mismatched unused tag, a live tag and a generated tag colliding
 with a live one. Check that no delivery reaches the wrong Reply.
 
@@ -2168,12 +2174,21 @@ outstanding, a complete Return B followed by multiple Ack(2) gives A
 B's content and gives B a bare Ack. Both frames are legal. This separate
 misdelivery qualifies for the approved fork repair.
 
-For split publication, mark the one pending mandatory or immediate tag
+For ordinary and split publication, mark the one pending mandatory or immediate tag
 at registration. Attach its return to that entry through single and
 multiple confirmations. Boundless `src/protocols/amqp/mod.rs` checks
 availability before collecting another such Body. Settlement, failed
 admission or channel teardown releases the slot. Caller departure and
-Delivery disposal leave pending attribution intact. Keep ordinary
+Delivery disposal leave pending attribution intact. Keep plain
 publishes concurrent and unconfirmed returns available to the aggregate
 drain. Exercise both early Deliveries through `publish.rs`, including
 replay of B's body, a separate Ack for A, and reuse after settlement.
+
+Both APIs share the channel's confirmation sequence. A second eligible
+publish through either would leave no way to choose between the two
+tags. Return WouldBlock before writing it. The ordinary publish test
+checks that the first tag still receives its return. A Return without
+an eligible tag could otherwise reach a later publish, and a second
+complete Return would overwrite the first. Reject both as method
+violations and check the Connection.Close(505) write in
+`unsolicited_and_duplicate_returns_reject_the_method`.

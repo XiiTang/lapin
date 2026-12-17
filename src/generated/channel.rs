@@ -288,6 +288,20 @@ pub(crate) enum Reply {
 
 impl Channel {
     pub(crate) fn receive_method(&self, method: AMQPClass) -> Result<()> {
+        // Close validates the sequence while capturing the received method.
+        if !matches!(
+            &method,
+            AMQPClass::Connection(protocol::connection::AMQPMethod::Close(_))
+                | AMQPClass::Channel(protocol::channel::AMQPMethod::Close(_))
+        ) && let Err(error) = self.validate_method_sequence()
+        {
+            return self.reject_frame_error(
+                0,
+                error,
+                method.get_amqp_class_id(),
+                method.get_amqp_method_id(),
+            );
+        }
         match method {
             AMQPClass::Basic(protocol::basic::AMQPMethod::QosOk(m)) => self.receive_basic_qos_ok(m),
             AMQPClass::Basic(protocol::basic::AMQPMethod::ConsumeOk(m)) => {
@@ -1403,8 +1417,9 @@ impl Channel {
         Ok(promise)
     }
     fn receive_connection_close(&self, method: protocol::connection::Close) -> Result<()> {
-        let validation = self.validate_channel0();
-        let rejected_channel = validation.is_err();
+        let validation = self
+            .validate_channel0()
+            .and_then(|()| self.validate_method_sequence());
         let validation = validation.and_then(|()| {
             if self.status.can_receive_messages() {
                 Ok(())
@@ -1427,7 +1442,7 @@ impl Channel {
         let close = self.connection_status.set_remote_close(close);
         if let Err(error) = validation {
             let error = error.with_remote_close(Some(close));
-            if rejected_channel {
+            if matches!(error.kind(), ErrorKind::ProtocolViolation(_)) {
                 self.reject_connection_frame(
                     &error,
                     method.get_amqp_class_id(),
@@ -1738,11 +1753,13 @@ impl Channel {
         Ok(promise)
     }
     fn receive_channel_close(&self, method: protocol::channel::Close) -> Result<()> {
-        let validation = if self.status.can_receive_messages() {
-            Ok(())
-        } else {
-            Err(self.status.state_error("channel.close"))
-        };
+        let validation = self.validate_method_sequence().and_then(|()| {
+            if self.status.can_receive_messages() {
+                Ok(())
+            } else {
+                Err(self.status.state_error("channel.close"))
+            }
+        });
         let existing = self.status.remote_close();
         let close = match existing {
             Some(close) => close,
@@ -1768,6 +1785,13 @@ impl Channel {
         let close = self.status.set_remote_close(close);
         if let Err(error) = validation {
             let error = error.with_remote_close(Some(close));
+            if matches!(error.kind(), ErrorKind::ProtocolViolation(_)) {
+                self.reject_connection_frame(
+                    &error,
+                    method.get_amqp_class_id(),
+                    method.get_amqp_method_id(),
+                );
+            }
             return Err(error);
         }
         self.on_channel_close_received(method, close)

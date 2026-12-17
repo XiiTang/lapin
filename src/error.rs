@@ -23,6 +23,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     kind: ErrorKind,
     driver_stop: bool,
+    unexpected_method: bool,
     notifier: Option<Notifier>,
     remote_close: Option<Arc<ReceivedClose>>,
 }
@@ -178,6 +179,23 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    pub(crate) fn unexpected_method(message: &'static str) -> Self {
+        Self {
+            unexpected_method: true,
+            ..ErrorKind::ProtocolViolation(crate::protocol::AMQPError::new(
+                crate::protocol::AMQPHardError::UNEXPECTEDFRAME.into(),
+                message.into(),
+            ))
+            .into()
+        }
+    }
+
+    /// A decoded method contradicted the pending subscription or publication.
+    #[must_use]
+    pub fn is_unexpected_method(&self) -> bool {
+        self.unexpected_method
+    }
+
     pub(crate) fn driver_stop() -> Self {
         Self {
             driver_stop: true,
@@ -424,6 +442,7 @@ impl From<ErrorKind> for Error {
             notifier: None,
             remote_close: None,
             driver_stop: false,
+            unexpected_method: false,
         }
     }
 }

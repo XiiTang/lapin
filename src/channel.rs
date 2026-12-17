@@ -263,6 +263,17 @@ impl Channel {
         self.waker.wake()
     }
 
+    fn validate_method_sequence(&self) -> Result<()> {
+        if self.status.pending_content() {
+            return Err(ErrorKind::ProtocolViolation(AMQPError::new(
+                AMQPHardError::UNEXPECTEDFRAME.into(),
+                format!("method during unfinished content on channel {}", self.id).into(),
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     fn validate_channel0(&self) -> Result<()> {
         if self.id == 0 {
             Ok(())
@@ -275,7 +286,7 @@ impl Channel {
         }
     }
     fn reject_connection_frame(&self, error: &Error, class_id: Identifier, method_id: Identifier) {
-        error!(channel=%self.id, "Got a connection frame on, closing connection");
+        error!(channel=%self.id, "Rejecting frame and closing connection");
         #[cfg(test)]
         self.close_dispatch
             .lock()
@@ -1723,10 +1734,7 @@ impl Channel {
             None
         };
         let Some(consumer) = registered else {
-            let error = Error::from(ErrorKind::ProtocolViolation(AMQPError::new(
-                AMQPHardError::UNEXPECTEDFRAME.into(),
-                "unexpected basic.consume-ok tag".into(),
-            )));
+            let error = Error::unexpected_method("unexpected basic.consume-ok tag");
             resolver.reject(error.clone());
             return self.reject_frame_error(
                 0,
@@ -1861,8 +1869,9 @@ impl Channel {
         let class_id = method.get_amqp_class_id();
         if self.status.confirm() && (!self.return_pending() || self.returned_messages.has_return())
         {
-            return self.handle_invalid_contents(
-                "unexpected basic.return".into(),
+            return self.reject_frame_error(
+                0,
+                Error::unexpected_method("unexpected basic.return"),
                 class_id,
                 method.get_amqp_method_id(),
             );

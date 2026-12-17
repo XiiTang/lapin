@@ -743,16 +743,8 @@ async fn confirmation_cannot_interrupt_a_return() {
             };
             let error = receive(confirm).unwrap_err();
             assert!(matches!(error.kind(),ErrorKind::ProtocolViolation(e) if e.get_id()==505));
-            let close = loop {
-                if let Some(frame) = fixture.frames.pop() {
-                    break frame;
-                }
-                tokio::task::yield_now().await;
-            };
-            assert!(
-                matches!(&*close,AMQPFrame::Method(0,AMQPClass::Connection(connection::AMQPMethod::Close(c))) if c.reply_code==505)
-            );
-            close.into_serialized_frame(1).1.resolve();
+            assert!(!error.is_unexpected_method());
+            fixture.finish_rejection(505).await;
             assert!(recv.await.unwrap().is_err());
             fixture.stop().await;
         }
@@ -791,6 +783,158 @@ async fn consume_ok_must_match_and_be_vacant() {
             matches!(pending.await.unwrap_err().kind(),ErrorKind::ProtocolViolation(e) if e.get_id()==505)
         );
         assert_eq!(original.tag().as_str(), "a");
+        fixture.stop().await;
+    }
+}
+
+fn returned(id: u16) -> AMQPFrame {
+    AMQPFrame::Method(
+        id,
+        AMQPClass::Basic(basic::AMQPMethod::Return(basic::Return {
+            reply_code: 312,
+            reply_text: "NO_ROUTE".into(),
+            exchange: "".into(),
+            routing_key: "first".into(),
+        })),
+    )
+}
+
+impl Fixture {
+    async fn finish_rejection(&self, code: u16) {
+        let close = loop {
+            if let Some(frame) = self.frames.pop() {
+                break frame;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(
+            matches!(&*close, AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(c))) if c.reply_code == code)
+        );
+        close.into_serialized_frame(1).1.resolve();
+        while !self.connection.status().errored() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn first_publish(&self, channel: &Channel) -> crate::publisher_confirm::PublisherConfirm {
+        let write = channel
+            .basic_publish_completion(
+                "".into(),
+                "first".into(),
+                crate::options::BasicPublishOptions {
+                    mandatory: true,
+                    immediate: false,
+                },
+                b"",
+                BasicProperties::default(),
+            )
+            .unwrap();
+        while let Some(frame) = self.frames.pop() {
+            frame.into_serialized_frame(1).1.resolve();
+        }
+        write.await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn control_channel_interleaving_stops_later_events() {
+    let fixture = Fixture::new();
+    let mut events = Box::pin(fixture.events.listener());
+    fixture.channels.handle_frame(returned(0)).unwrap();
+    let error = fixture.channels.handle_frame(returned(0)).unwrap_err();
+    assert!(!error.is_unexpected_method());
+    fixture
+        .channels
+        .handle_frame(AMQPFrame::Method(
+            0,
+            AMQPClass::Connection(connection::AMQPMethod::Blocked(connection::Blocked {
+                reason: "later".into(),
+            })),
+        ))
+        .unwrap();
+    assert!(!fixture.connection.status().blocked());
+    assert!(
+        events
+            .as_mut()
+            .poll_next(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    fixture.finish_rejection(505).await;
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn ordinary_publish_refusal_preserves_the_first_return() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    channel.status().set_confirm();
+    let first = fixture.first_publish(&channel).await;
+    let second = channel
+        .basic_publish(
+            "".into(),
+            "second".into(),
+            crate::options::BasicPublishOptions {
+                mandatory: false,
+                immediate: true,
+            },
+            b"",
+            BasicProperties::default(),
+        )
+        .await;
+    assert!(second.unwrap_err().wouldblock());
+    assert!(fixture.frames.pop().is_none());
+    fixture
+        .channels
+        .handle_frame(returned(channel.id()))
+        .unwrap();
+    channel
+        .handle_content_header_frame(60, 0, BasicProperties::default())
+        .unwrap();
+    fixture
+        .channels
+        .handle_frame(AMQPFrame::Method(
+            channel.id(),
+            AMQPClass::Basic(basic::AMQPMethod::Ack(basic::Ack {
+                delivery_tag: 1,
+                multiple: false,
+            })),
+        ))
+        .unwrap();
+    assert!(
+        matches!(first.await.unwrap(), crate::publisher_confirm::Confirmation::Ack(Some(message)) if message.delivery.routing_key.as_str()=="first")
+    );
+    assert!(!channel.return_pending());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn unsolicited_and_duplicate_returns_reject_the_method() {
+    for duplicate in [false, true] {
+        let fixture = Fixture::new();
+        let channel = fixture.channel();
+        channel.status().set_confirm();
+        let first = if duplicate {
+            let first = fixture.first_publish(&channel).await;
+            fixture
+                .channels
+                .handle_frame(returned(channel.id()))
+                .unwrap();
+            channel
+                .handle_content_header_frame(60, 0, BasicProperties::default())
+                .unwrap();
+            Some(first)
+        } else {
+            None
+        };
+        let error = fixture
+            .channels
+            .handle_frame(returned(channel.id()))
+            .unwrap_err();
+        assert!(error.is_unexpected_method());
+        fixture.finish_rejection(505).await;
+        if let Some(first) = first {
+            assert!(first.await.unwrap_err().is_unexpected_method());
+        }
         fixture.stop().await;
     }
 }
