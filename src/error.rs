@@ -182,7 +182,7 @@ impl Error {
     pub(crate) fn unexpected_method(message: &'static str) -> Self {
         Self {
             unexpected_method: true,
-            ..ErrorKind::ProtocolViolation(crate::protocol::AMQPError::new(
+            ..ErrorKind::ProtocolViolation(AMQPError::new(
                 crate::protocol::AMQPHardError::UNEXPECTEDFRAME.into(),
                 message.into(),
             ))
