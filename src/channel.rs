@@ -1463,7 +1463,12 @@ impl Channel {
         }) {
             return Ok(());
         }
-        self.events_sender.send_flow(method.active);
+        let key = self
+            .remote_close_observer
+            .as_ref()
+            .and_then(|observer| observer.channel_key())
+            .unwrap_or_else(|| u64::from(self.id));
+        self.events_sender.send_flow(key, method.active);
         self.wake();
         let channel = self.clone();
         self.internal_rpc.spawn_peer_reply(async move {

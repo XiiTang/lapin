@@ -2120,3 +2120,13 @@ the connection. Expose a read-only query on the channel's existing
 registry for `src/protocols/amqp/completion.rs`. Keep admission policy in
 Boundless. Check that the duplicate sends nothing, the original consumer
 still receives deliveries and the tag can be reused after retirement.
+
+### Identify the channel in flow events (#2519)
+
+Upstream applies Flow per channel but emits only the active bit.
+A queued pause and resume on different channels are indistinguishable
+to a Program. Carry the issued channel key supplied at creation through
+event enqueue. Boundless `src/protocols/amqp/{mod,output,program}.rs`
+exposes it on Flow and the Channel and TxChannel grants. Read events
+after wire-number reuse and match each to its original grant. Preserve
+connection-wide Blocked and Unblocked events.

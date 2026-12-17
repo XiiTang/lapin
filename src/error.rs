@@ -65,6 +65,11 @@ impl fmt::Debug for ReceivedClose {
 }
 /// Observe an actual received Close before shutdown or promise completion.
 pub trait RemoteCloseObserver: Send + Sync + 'static {
+    /// Application correlation key for events on this channel allocation.
+    fn channel_key(&self) -> Option<u64> {
+        None
+    }
+
     /// Called with the original method after pure validation and before any shutdown effects.
     /// Runs synchronously on the I/O thread under the shutdown guard.
     /// Do not wait or reenter native code.

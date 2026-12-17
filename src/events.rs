@@ -196,8 +196,8 @@ impl EventsSender {
         self.send(Event::ConnectionUnblocked);
     }
 
-    pub(crate) fn send_flow(&self, active: bool) {
-        self.send(Event::SendFlow(active));
+    pub(crate) fn send_flow(&self, channel: u64, active: bool) {
+        self.send(Event::SendFlow { channel, active });
     }
 
     pub(crate) fn error(&self, error: Error) {
@@ -223,7 +223,12 @@ pub enum Event {
     ConnectionUnblocked,
     /// The broker has changed the allowed flow direction.
     /// `true` means publishing is permitted; `false` means it is paused.
-    SendFlow(bool),
+    SendFlow {
+        /// The application key when supplied, otherwise the wire channel.
+        channel: u64,
+        /// Whether publishing is permitted.
+        active: bool,
+    },
     /// An error occurred on the connection. A full queue may omit this
     /// notification. The selected error is available on ConnectionStatus.
     Error(Error),
@@ -244,7 +249,7 @@ mod tests {
             .sender()
             .error(crate::ErrorKind::MissingHeartbeatError.into());
         assert!(!events.held());
-        events.sender().send_flow(true);
+        events.sender().send_flow(17, true);
         assert!(events.held());
         events
             .sender()
@@ -257,7 +262,10 @@ mod tests {
         }
         assert!(matches!(
             poll_once(listener.next()).await,
-            Some(Some(Event::SendFlow(true)))
+            Some(Some(Event::SendFlow {
+                channel: 17,
+                active: true
+            }))
         ));
         assert!(!events.held());
         assert!(poll_once(listener.next()).await.is_none());
