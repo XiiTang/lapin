@@ -2148,6 +2148,14 @@ Check the routed control channel too. Two consecutive Return methods
 there must stop a following Blocked event. Validate a Close inside its
 receiver to retain the rejected method and its observer context. Boundless
 checks the rejected Connection.Close on a channel awaiting a header.
+A Channel.Close interrupting content on zero has no application channel
+observer. Use the connection observer for that rejection so Boundless
+keeps the peer method and reports the violation. Its scripted peer checks
+both Close methods on zero. The routing tests check the 505 write for
+a partial Get interrupted by Channel.Close and for Connection.Close
+interrupting content on zero. The former fails the Get and sibling QoS
+with the rejected envelope. A pending Get without content and a
+Connection.Close on zero during content on another channel remain legal.
 
 ### Protect active consumer registrations (#2517)
 

@@ -290,7 +290,13 @@ impl Channel {
         } else {
           None
         };
-        let context = self.remote_close_observer.as_ref().and_then(|observer| {
+        // Channel zero has no application channel to capture a rejected Close.
+        let observer = if self.id == 0 && validation.as_ref().is_err_and(|error| matches!(error.kind(), ErrorKind::ProtocolViolation(_))) {
+          &self.connection_close_observer
+        } else {
+          &self.remote_close_observer
+        };
+        let context = observer.as_ref().and_then(|observer| {
           observer.received_with_dispatch(&received, validation.is_ok(), dispatch.as_ref())
         });
         {{/if}}

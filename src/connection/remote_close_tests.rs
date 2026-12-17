@@ -938,3 +938,62 @@ async fn unsolicited_and_duplicate_returns_reject_the_method() {
         fixture.stop().await;
     }
 }
+
+#[tokio::test]
+async fn channel_close_interrupting_partial_get_rejects_the_connection() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let sibling = fixture.channel();
+    let get = partial_get(&channel);
+    let qos = sibling
+        .basic_qos_completion(1, BasicQosOptions::default())
+        .unwrap();
+    while let Some(frame) = fixture.frames.pop() {
+        frame.into_serialized_frame(1).1.resolve();
+    }
+    let close = channel::Close {
+        reply_code: 200,
+        reply_text: "private peer text".into(),
+        class_id: 60,
+        method_id: 70,
+    };
+    let expected = RemoteClose::Channel(close.clone());
+    let error = fixture
+        .channels
+        .handle_frame(AMQPFrame::Method(
+            channel.id(),
+            AMQPClass::Channel(channel::AMQPMethod::Close(close)),
+        ))
+        .unwrap_err();
+    check(&error, &expected);
+    fixture.finish_rejection(505).await;
+    for failure in [get.await.unwrap_err(), qos.await.unwrap_err()] {
+        assert!(matches!(failure.kind(), ErrorKind::ProtocolViolation(e) if e.get_id()==505));
+        check(&failure, &expected);
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn connection_close_interrupting_control_content_is_rejected() {
+    let fixture = Fixture::new();
+    fixture.channels.handle_frame(returned(0)).unwrap();
+    let close = connection::Close {
+        reply_code: 200,
+        reply_text: "private peer text".into(),
+        class_id: 60,
+        method_id: 50,
+    };
+    let expected = RemoteClose::Connection(close.clone());
+    let error = fixture
+        .channels
+        .handle_frame(AMQPFrame::Method(
+            0,
+            AMQPClass::Connection(connection::AMQPMethod::Close(close)),
+        ))
+        .unwrap_err();
+    check(&error, &expected);
+    fixture.finish_rejection(505).await;
+    check(&fixture.connection.status().error().unwrap(), &expected);
+    fixture.stop().await;
+}
