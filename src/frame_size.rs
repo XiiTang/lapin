@@ -1,4 +1,5 @@
 //! Encoded sizes of outbound frames, measured without allocating them.
+use crate::Error;
 use crate::protocol::{AMQPClass, BasicProperties, basic::gen_properties, gen_class};
 use amq_protocol::frame::{AMQPFrame, BackToTheBuffer, GenError, WriteContext, gen_frame};
 use std::io;
@@ -53,26 +54,24 @@ impl BackToTheBuffer for Counter {
 
 fn measure(
     serialize: impl Fn(WriteContext<Counter>) -> amq_protocol::frame::GenResult<Counter>,
-) -> u64 {
-    // Serializing into a counter has no failure of its own; a generator
-    // error leaves nothing to send, so it measures as unsendable.
+) -> crate::Result<u64> {
     serialize(Counter::default().into())
         .map(|context| context.write.end)
-        .unwrap_or(u64::MAX)
+        .map_err(Error::serialisation)
 }
 
 /// The whole encoded size of a method frame carrying `method`.
-pub(crate) fn method_frame_bytes(method: &AMQPClass) -> u64 {
-    measure(gen_class(method)).saturating_add(FRAME_OVERHEAD)
+pub(crate) fn method_frame_bytes(method: &AMQPClass) -> crate::Result<u64> {
+    Ok(measure(gen_class(method))? + FRAME_OVERHEAD)
 }
 
 /// The whole encoded size of a content header frame with `properties`.
-pub(crate) fn header_frame_bytes(properties: &BasicProperties) -> u64 {
-    measure(gen_properties(properties)).saturating_add(FRAME_OVERHEAD + HEADER_FIXED)
+pub(crate) fn header_frame_bytes(properties: &BasicProperties) -> crate::Result<u64> {
+    Ok(measure(gen_properties(properties))? + FRAME_OVERHEAD + HEADER_FIXED)
 }
 
 /// The whole encoded size of `frame`.
-pub(crate) fn frame_bytes(frame: &AMQPFrame) -> u64 {
+pub(crate) fn frame_bytes(frame: &AMQPFrame) -> crate::Result<u64> {
     measure(gen_frame(frame))
 }
 
@@ -106,8 +105,8 @@ mod tests {
             ..Default::default()
         }));
         let frame = AMQPFrame::Method(3, method.clone());
-        assert_eq!(method_frame_bytes(&method), encoded(&frame));
-        assert_eq!(frame_bytes(&frame), encoded(&frame));
+        assert_eq!(method_frame_bytes(&method).unwrap(), encoded(&frame));
+        assert_eq!(frame_bytes(&frame).unwrap(), encoded(&frame));
 
         let properties = BasicProperties::default()
             .with_content_type("text/plain".into())
@@ -120,7 +119,7 @@ mod tests {
                 properties: properties.clone(),
             },
         );
-        assert_eq!(header_frame_bytes(&properties), encoded(&header));
+        assert_eq!(header_frame_bytes(&properties).unwrap(), encoded(&header));
         let publish = AMQPClass::Basic(basic::AMQPMethod::Publish(basic::Publish {
             exchange: "e".into(),
             routing_key: "k".into(),
@@ -128,7 +127,7 @@ mod tests {
             immediate: false,
         }));
         assert_eq!(
-            method_frame_bytes(&publish),
+            method_frame_bytes(&publish).unwrap(),
             encoded(&AMQPFrame::Method(1, publish.clone()))
         );
     }

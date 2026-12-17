@@ -816,7 +816,7 @@ impl<
                     match e {
                         GenError::BufferTooSmall(_)
                             if self.send_buffer.available_data() == 0
-                                && self.grow_send_buffer(&next_msg) =>
+                                && self.grow_send_buffer(&next_msg)? =>
                         {
                             // The empty buffer now holds exactly this frame.
                             self.frames.retry(next_msg);
@@ -840,13 +840,13 @@ impl<
     /// An empty send buffer that cannot hold the next frame grows to exactly
     /// that frame. After Tune every method and header frame has passed the
     /// outbound admission, and body frames are split below the ceiling.
-    fn grow_send_buffer(&mut self, frame: &AMQPFrame) -> bool {
-        let size = crate::frame_size::frame_bytes(frame);
+    fn grow_send_buffer(&mut self, frame: &AMQPFrame) -> Result<bool> {
+        let size = crate::frame_size::frame_bytes(frame)?;
         let grown = usize::try_from(size).is_ok_and(|size| self.send_buffer.grow(size));
         if grown {
             self.record_buffers();
         }
-        grown
+        Ok(grown)
     }
 
     fn handle_frames(&mut self, connection_killswitch: &KillSwitch) -> Result<bool> {

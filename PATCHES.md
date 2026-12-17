@@ -2102,3 +2102,12 @@ so Get and Return do not carry space for a Consumer. The same consumer
 still receives the header and body. Mark DispatchKey::same as must-use
 for the receipt comparisons in the AMQP adapter. The delivery sequence
 and dispatch tests cover both paths.
+
+### Report serialization failures during measurement (#2119)
+
+The fork's counting writer maps generator errors to the maximum u64.
+A field value without a wire tag then appears to exceed the frame limit.
+Propagate serialization failure through measurement and admission before
+queuing frames. Boundless `src/protocols/amqp/completion.rs` relies on
+actual measured sizes. Exercise native admission with an unencodable
+table and check that no frame or confirmation is registered.

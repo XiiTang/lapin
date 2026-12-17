@@ -456,13 +456,14 @@ async fn outbound_refusals(offer: u32, query: &str, agreed: u32) {
     let address = listener.local_addr().unwrap();
     // A declare and a header of exactly `size` whole bytes.
     let declare_of = |size: u64| {
-        let base = crate::frame_size::method_frame_bytes(&declare(table(0)));
+        let base = crate::frame_size::method_frame_bytes(&declare(table(0))).unwrap();
         table((size - base) as usize)
     };
     let headers_of = |size: u64| {
         let base = crate::frame_size::header_frame_bytes(
             &BasicProperties::default().with_headers(table(0)),
-        );
+        )
+        .unwrap();
         BasicProperties::default().with_headers(table((size - base) as usize))
     };
     let peer = tokio::spawn(async move {
@@ -524,6 +525,13 @@ async fn outbound_refusals(offer: u32, query: &str, agreed: u32) {
     let connection = connect(address, query).await.unwrap();
     let one = ends(connection.create_channel()).await.unwrap();
     let two = ends(connection.create_channel()).await.unwrap();
+    let mut invalid = FieldTable::default();
+    invalid.insert("x".into(), AMQPValue::ShortString("x".into()));
+    let error = one
+        .queue_declare("q".into(), Default::default(), invalid.clone())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::SerialisationError(_)));
     let refused = one
         .queue_declare(
             "q".into(),
@@ -541,6 +549,17 @@ async fn outbound_refusals(offer: u32, query: &str, agreed: u32) {
     ends(two.confirm_select(ConfirmSelectOptions::default()))
         .await
         .unwrap();
+    let error = two
+        .basic_publish(
+            "".into(),
+            "q".into(),
+            BasicPublishOptions::default(),
+            b"x",
+            BasicProperties::default().with_headers(invalid),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind(), ErrorKind::SerialisationError(_)));
     let refused = two
         .basic_publish(
             "".into(),

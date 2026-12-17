@@ -473,7 +473,7 @@ impl Channel {
     /// frame ceiling, before anything is queued or registered for it.
     pub(crate) fn admit_frames(&self, method: &AMQPClass) -> Result<()> {
         let maximum = self.configuration.frame_ceiling();
-        let observed = crate::frame_size::method_frame_bytes(method);
+        let observed = crate::frame_size::method_frame_bytes(method)?;
         if observed > maximum {
             return Err(crate::OutboundLimit::FrameBytes.exceeded(maximum, observed));
         }
@@ -505,7 +505,7 @@ impl Channel {
             },
         )))?;
         let maximum = self.configuration.frame_ceiling();
-        let observed = crate::frame_size::header_frame_bytes(properties);
+        let observed = crate::frame_size::header_frame_bytes(properties)?;
         if observed > maximum {
             return Err(crate::OutboundLimit::FrameBytes.exceeded(maximum, observed));
         }
