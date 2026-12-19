@@ -359,7 +359,16 @@ impl FrameEntry {
         self.sending.reject(error)
     }
 
-    pub(crate) fn into_serialized_frame(self, sz: FrameSize) -> (FrameSize, FrameSending) {
+    pub(crate) fn into_serialized_frame(mut self, sz: FrameSize) -> (FrameSize, FrameSending) {
+        // Serialization drops the frame: its sending carries whether it is
+        // Connection.Open to the write that completes it.
+        self.sending.opens_connection = matches!(
+            &self.frame,
+            AMQPFrame::Method(
+                0,
+                AMQPClass::Connection(crate::protocol::connection::AMQPMethod::Open(_))
+            )
+        );
         (sz, self.sending)
     }
 }
@@ -382,6 +391,7 @@ pub(crate) struct FrameSending {
     canceler: Option<Box<dyn Cancelable + Send + Sync>>,
     resolver: Option<PromiseResolver<()>>,
     request_written: Option<Arc<std::sync::atomic::AtomicBool>>,
+    opens_connection: bool,
 }
 
 impl FrameSending {
@@ -393,7 +403,14 @@ impl FrameSending {
             canceler,
             resolver,
             request_written: None,
+            opens_connection: false,
         }
+    }
+
+    /// Whether this frame is Connection.Open: once all of it is written,
+    /// the client is open (AMQP 0-9-1 §2.3.7).
+    pub(crate) fn opens_connection(&self) -> bool {
+        self.opens_connection
     }
 
     pub(crate) fn reject(&self, error: Error) {

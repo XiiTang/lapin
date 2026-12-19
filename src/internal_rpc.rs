@@ -192,7 +192,8 @@ impl InternalRPCHandle {
         self.send(InternalCommand::CloseDroppedConnection);
     }
 
-    // All receive paths which return ProtocolViolation enter this handoff.
+    // All receive paths which return ProtocolViolation enter this handoff, and
+    // so does a known frame type refused from its oversized prefix.
     pub(crate) fn reject_frame(
         &self,
         channel: ChannelId,

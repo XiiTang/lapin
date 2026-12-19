@@ -802,7 +802,7 @@ impl Channel {
         )
     }
 
-    fn reject_frame_error(
+    pub(crate) fn reject_frame_error(
         &self,
         close_channel: ChannelId,
         error: Error,
@@ -833,9 +833,10 @@ impl Channel {
         class_id: Identifier,
         method_id: Identifier,
     ) -> Promise<()> {
-        let ErrorKind::ProtocolViolation(error) = error.kind() else {
+        let Some(error) = rejection_reply(error) else {
             unreachable!("only a rejected frame requests a protocol-violation close");
         };
+        let error = &error;
         self.connection_status.unblock();
         let (written, resolver) = Promise::new("protocol-violation close write");
         let method = if self.id == 0 {
@@ -1937,6 +1938,20 @@ impl Drop for AuthenticationGuard {
                 .with_remote_close(self.status.remote_close());
             resolver.reject(error);
         }
+    }
+}
+
+/// The Close reply a rejected frame requests: a protocol violation names
+/// its own, and a known frame type above the frame ceiling is refused with
+/// 501 from its prefix.
+pub(crate) fn rejection_reply(error: &Error) -> Option<AMQPError> {
+    match error.kind() {
+        ErrorKind::ProtocolViolation(error) => Some(error.clone()),
+        ErrorKind::FrameTooLarge { observed, .. } => Some(AMQPError::new(
+            AMQPHardError::FRAMEERROR.into(),
+            format!("frame too large: {observed} bytes").into(),
+        )),
+        _ => None,
     }
 }
 

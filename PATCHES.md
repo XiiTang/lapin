@@ -211,8 +211,51 @@ longer answered.
 
 `IoLoop::parse` reports an oversized peer frame as `FrameTooLarge`, retaining
 its whole advertised size and the receiving maximum. This keeps a malformed peer
-response distinct from local resource exhaustion, including the negotiated-frame
-check after parsing. Boundless maps these errors only at `amqp::Native::lapin`.
+response distinct from local resource exhaustion. Boundless maps these errors
+only at `amqp::Native::lapin`.
+
+**Close(501) for an oversized known frame (Boundless #2514).** Upstream answers
+a frame above its limit with `report_protocol_violation(FRAMEERROR)`, which asks
+for Connection.Close(501) as AMQP 0-9-1 §4.2.3 requires, and then loses that
+write when `critical_error` stops I/O. An earlier version of this patch replaced
+the request with `critical_error(FrameTooLarge)` and recorded no reason; the
+typed error it needed does not exclude the request. The request is restored
+through the #378 owner, and `FrameTooLarge` stays the connection's end:
+- `IoLoop::parse` refuses the 7-byte prefix of a METHOD, HEADER, BODY or
+  HEARTBEAT frame above the frame ceiling through
+  `Channels::reject_oversized_frame`, the same guarded admission as a parsed
+  rejection (`Channel::reject_frame_error`). `rejection_reply` gives its Close:
+  501, "frame too large: N bytes", class 0, method 0.
+- Silence instead, as today: a frame of an undefined type, and a frame already
+  wholly buffered whose end octet is wrong (§4.2.3 requires both to close
+  without sending anything); and every prefix before Connection.Open is wholly
+  written on this transport (§2.2.4; the client is open once it has sent Open,
+  §2.3.7). Serialization carries whether a frame is Open
+  (`FrameSending::opens_connection`) to the write that completes it, and a
+  transport reset clears the fact. Upstream checks its own early bound before
+  OpenOk and requests the Close at any stage; this difference is §2.2.4's.
+- The prefix stays unconsumed, so from the admission until the Close write
+  settles the loop neither reads nor parses (`IoLoop::refusing`). Its error
+  reaches `critical_error` from both parse entries, the nested one in the read
+  loop included, and is handed off once. End of input read in the same pass
+  does not retire the write, before OpenOk included.
+- The claim is a bounded write attempt (#378's ten-second timer); a failed or
+  abandoned write still ends with `FrameTooLarge`. The refused frame's unread
+  payload precedes any CloseOk, so the close handshake stays incomplete, as it
+  would upstream.
+- The consumed-length check after parsing is deleted: the prefix check reads
+  the same declared length, and the protocol header has a fixed size.
+Reassess the inherited write loss when an upstream release writes its
+requested Close. Regressions: `connection::oversize_close_tests` (each known
+type, a held write with a processed readable wake and no read or parse, prefix
+and end of input in one pass on both sides of Open, a failed write, a stop
+while pending, the bad-end precedence pair, the type-9 and bad-end controls,
+and the Open boundary with Open held at its last byte), and
+`connection::memory_limit_tests` (`an_oversized_frame_prefix_is_refused_without_growth`,
+`a_lower_tune_offer_governs_before_open_ok` with Close(501), and
+`an_incoming_frame_over_a_low_proposal_is_refused_before_tune` with silence).
+Boundless `an_oversized_peer_frame_is_an_invalid_response_before_its_body_arrives`
+relies on the Close and the typed end.
 
 Regressions (macOS arm64): `cargo test --locked --no-default-features --features
 tokio --lib limits::` checks the exact three body/delivery limits and release;
@@ -330,7 +373,8 @@ section are retained as evidence of the earlier implementation, not the current
 checkpoint. Already-completed replies keep their value.
 Closing admission changes channel state without canceling a partial basic.get.
 Normal input is discarded while rejecting; a later Close cannot run native
-teardown against the retained verdict. Reads remain active to observe EOF.
+teardown against the retained verdict. Reads remain active to observe EOF,
+except while an oversized prefix is refused (W11e), when nothing is read.
 Handshake rejection reuses #369's HandshakeResolver, released only when the write
 settles or is abandoned. A local Channel.Close remains channel-scoped; its
 original verdict still ends the connection. Blocked writes are released for the
@@ -1744,7 +1788,8 @@ max(4096, frame_max)`, governs every place a frame size is enforced or a
 buffer grows, before and after Tune: `Channel::admit_frames` (every
 generated method completion, StartOk and SecureOk included),
 `Channel::admit_publish`, body fragmentation (`frame_ceiling − 8`), the
-incoming prefix check and the consumed-length check in `IoLoop::parse`,
+incoming prefix check in `IoLoop::parse` (the consumed-length check after
+parsing read the same declared length and is deleted, W11e),
 `IoLoop::frame_buffered`, receive growth in `IoLoop::grow_for_next_frame`;
 send growth follows admitted frames. Before Tune `frame_max` is the
 proposal, which `NegotiatedConfig::new` raises to 4,096 when it is nonzero

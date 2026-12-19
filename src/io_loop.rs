@@ -59,6 +59,14 @@ pub(crate) struct IoLoop<
     half_closed: bool,
     first_connection: bool,
     rejected_frame: Option<Error>,
+    /// Connection.Open is wholly written on this transport: from here on the
+    /// client is open (AMQP 0-9-1 §2.3.7), and an oversized known frame is
+    /// answered with Close(501) instead of silence (§2.2.4, §4.2.3).
+    open_written: bool,
+    /// An oversized frame prefix was refused with an admitted rejection.
+    /// The prefix stays unconsumed, so nothing more is read or parsed while
+    /// its Close is written.
+    refusing: bool,
     force_stop: KillSwitch,
     /// A content header whose body found no room in the receive budget:
     /// dispatched once a release makes room, and nothing is read or parsed
@@ -119,6 +127,8 @@ impl<
             half_closed: false,
             first_connection: true,
             rejected_frame: None,
+            open_written: false,
+            refusing: false,
             force_stop,
             held_frame: None,
             reading_paused: false,
@@ -130,6 +140,8 @@ impl<
     fn reset(&mut self) {
         self.status = Status::Initial;
         self.rejected_frame = None;
+        self.open_written = false;
+        self.refusing = false;
         self.held_frame = None;
         self.update_pause();
         self.receive_buffer.reset();
@@ -174,6 +186,9 @@ impl<
     }
 
     fn can_read(&mut self) -> bool {
+        if self.refusing {
+            return false;
+        }
         if !self.paused() {
             self.grow_for_next_frame();
         }
@@ -218,7 +233,7 @@ impl<
     }
 
     fn can_parse(&self) -> bool {
-        !self.paused() && self.receive_buffer.available_data() > 0
+        !self.refusing && !self.paused() && self.receive_buffer.available_data() > 0
     }
 
     /// A held header or a held event waits for room: the peer's input
@@ -243,6 +258,9 @@ impl<
     /// may already have been polled, so the loop must not sleep on it
     /// (Boundless ADR-0192); an incomplete frame waits for the socket.
     fn can_resume(&self) -> bool {
+        if self.refusing {
+            return false;
+        }
         match &self.held_frame {
             Some(frame) => !self.no_room(frame),
             None => !self.channels.events_held() && self.frame_buffered(),
@@ -293,7 +311,8 @@ impl<
         trace!(status=?self.status, connection_status=?self.connection_status.state(), internal_rpc_empty=%self.internal_rpc.is_empty(), frames_pending=%self.frames.has_pending(), conn_killed=%connection_killswitch.killed(), ser_frames_empty=%self.serialized_frames.is_empty(), "Should continue?");
 
         match self.status {
-            Status::Initial => !self.half_closed,
+            // An admitted refusal's Close still gets its write after EOF.
+            Status::Initial => !self.half_closed || self.refusing,
             Status::Stop => false,
             Status::Connected => {
                 self.connection_status.connected()
@@ -547,6 +566,10 @@ impl<
         if self.paused() {
             self.channels.paused_pass();
         }
+        #[cfg(test)]
+        self.configuration
+            .loop_passes
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.check_connection_state();
         trace!(
             can_read=%self.socket_state.readable(),
@@ -564,11 +587,17 @@ impl<
         // Keep I/O and its RPC scope alive until that close's write completion
         // applies the original error. Later input can abandon the attempt, but
         // shared shutdown ownership prevents any of its native side effects.
-        if matches!(error.kind(), ErrorKind::ProtocolViolation(_))
+        // A refused oversized prefix reads no later input; its error reaches
+        // here from both parse entries, and only the first hands it off.
+        let refused = self.refusing && matches!(error.kind(), ErrorKind::FrameTooLarge { .. });
+        if (matches!(error.kind(), ErrorKind::ProtocolViolation(_)) || refused)
             && self.rejected_frame.is_none()
             && !self.connection_status.errored()
         {
             self.rejected_frame = Some(error.clone());
+            return Err(error);
+        }
+        if refused && !self.connection_status.errored() {
             return Err(error);
         }
         // If writing fails, the rejection still owns the connection's end.
@@ -713,6 +742,9 @@ impl<
                             trace!("{} to write to complete this frame", to_write - written);
                             written = 0;
                         } else {
+                            if sending.opens_connection() {
+                                self.open_written = true;
+                            }
                             sending.resolve();
                             written -= to_write;
                         }
@@ -879,40 +911,66 @@ impl<
         Ok(did_something)
     }
 
+    /// Whether an oversized prefix of `size` bytes is answered with
+    /// Connection.Close(501) (AMQP 0-9-1 §4.2.3). Silence instead:
+    /// - before Connection.Open is wholly written (§2.2.4);
+    /// - for a frame type the protocol does not define;
+    /// - for a frame already wholly buffered whose end octet is wrong.
+    fn refuses_with_close(&self, size: u64) -> bool {
+        if !self.open_written {
+            return false;
+        }
+        let context = self.receive_buffer.parsing_context();
+        use protocol::constants::{FRAME_BODY, FRAME_HEADER, FRAME_HEARTBEAT, FRAME_METHOD};
+        let frame_type = context.iter().next().copied();
+        if !frame_type
+            .is_some_and(|t| [FRAME_METHOD, FRAME_HEADER, FRAME_BODY, FRAME_HEARTBEAT].contains(&t))
+        {
+            return false;
+        }
+        let end = usize::try_from(size - 1)
+            .ok()
+            .and_then(|end| context.iter().nth(end).copied());
+        end.is_none_or(|end| end == protocol::constants::FRAME_END)
+    }
+
     fn parse(&mut self, connection_killswitch: &KillSwitch) -> Result<Option<AMQPFrame>> {
+        #[cfg(test)]
+        self.configuration
+            .parse_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if let Some(size) = self.next_frame_size() {
             let maximum = self.configuration.frame_ceiling();
             if size > maximum {
-                return self
-                    .critical_error(
-                        connection_killswitch,
-                        ErrorKind::FrameTooLarge {
-                            maximum,
-                            observed: size,
+                let error: Error = ErrorKind::FrameTooLarge {
+                    maximum,
+                    observed: size,
+                }
+                .into();
+                if self.refuses_with_close(size) {
+                    error!(bytes = size, "received large frame");
+                    match self.channels.reject_oversized_frame(error) {
+                        Ok(error) => {
+                            self.refusing = true;
+                            return Err(error);
                         }
-                        .into(),
-                    )
+                        Err(error) => {
+                            return self
+                                .critical_error(connection_killswitch, error)
+                                .map(|_| None);
+                        }
+                    }
+                }
+                return self
+                    .critical_error(connection_killswitch, error)
                     .map(|_| None);
             }
         }
         let context = self.receive_buffer.parsing_context();
         match parse_frame(context) {
             Ok((i, f)) => {
+                // The size peek above reads the same declared length.
                 let consumed = self.receive_buffer.offset(i);
-                let frame_max = self.configuration.frame_ceiling() as usize;
-                if consumed > frame_max {
-                    error!(bytes = consumed, "received large frame");
-                    return self
-                        .critical_error(
-                            connection_killswitch,
-                            ErrorKind::FrameTooLarge {
-                                maximum: frame_max as u64,
-                                observed: consumed as u64,
-                            }
-                            .into(),
-                        )
-                        .map(|_| None);
-                }
                 self.receive_buffer.consume(consumed);
                 Ok(Some(f))
             }

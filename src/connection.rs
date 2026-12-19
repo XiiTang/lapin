@@ -720,6 +720,8 @@ impl Connect for &str {
 #[cfg(test)]
 mod memory_limit_tests;
 #[cfg(test)]
+mod oversize_close_tests;
+#[cfg(test)]
 mod receive_pause_tests;
 
 #[cfg(test)]

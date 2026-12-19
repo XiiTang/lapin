@@ -120,6 +120,12 @@ pub(crate) struct NegotiatedConfig {
     /// The receive and send buffer capacities the I/O loop last set.
     #[cfg(test)]
     pub(crate) buffer_capacity: Arc<[std::sync::atomic::AtomicUsize; 2]>,
+    /// How often the I/O loop tried to parse a frame.
+    #[cfg(test)]
+    pub(crate) parse_attempts: Arc<std::sync::atomic::AtomicUsize>,
+    /// How many passes the I/O loop finished.
+    #[cfg(test)]
+    pub(crate) loop_passes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -145,6 +151,10 @@ impl NegotiatedConfig {
             consumer_slots: Default::default(),
             #[cfg(test)]
             buffer_capacity: Default::default(),
+            #[cfg(test)]
+            parse_attempts: Default::default(),
+            #[cfg(test)]
+            loop_passes: Default::default(),
             inner: Arc::new(RwLock::new(Inner {
                 frame_max: match uri.query.frame_max.unwrap_or_default() {
                     0 => 0,

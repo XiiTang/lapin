@@ -317,6 +317,24 @@ impl Channels {
         self.events.parse_stopped();
     }
 
+    /// Refuses a known frame type above the frame ceiling from its prefix
+    /// through the same guarded admission as a parsed rejection: Ok with
+    /// the admitted rejection, which requests Connection.Close(501), or Err
+    /// with the end already selected in its place.
+    pub(crate) fn reject_oversized_frame(&self, error: Error) -> Result<Error> {
+        let _shutdown = self.connection_status.shutdown_guard();
+        let unselected = self.connection_status.rejection().is_none();
+        let error = self
+            .channel0
+            .reject_frame_error(0, error, 0, 0)
+            .expect_err("a frame rejection always ends the connection");
+        if unselected && self.connection_status.rejection().is_some() {
+            Ok(error)
+        } else {
+            Err(error)
+        }
+    }
+
     pub(crate) fn handle_frame(&self, f: AMQPFrame) -> Result<()> {
         let _shutdown = self.connection_status.shutdown_guard();
         if let Some(error) = self.connection_status.rejection() {

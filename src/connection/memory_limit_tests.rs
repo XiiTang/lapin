@@ -294,6 +294,11 @@ async fn an_oversized_frame_prefix_is_refused_without_growth() {
     let peer = tokio::spawn(async move {
         let mut stream = established(listener, 8192, 0).await;
         stream.write_all(&oversized_prefix(9000)).await.unwrap();
+        assert!(matches!(
+            read(&mut stream).await,
+            AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(close)))
+                if close.reply_code == 501
+        ));
         let _ = done.await;
     });
     let connection = connect(address, "").await.unwrap();
@@ -321,8 +326,16 @@ async fn a_lower_tune_offer_governs_before_open_ok() {
                 .write_all(&oversized_prefix(agreed + 1))
                 .await
                 .unwrap();
+            // Open is written, so the refusal is answered with Close(501).
             let mut rest = Vec::new();
             let _ = stream.read_to_end(&mut rest).await;
+            let (tail, frame) = parse_frame(rest.as_slice()).unwrap();
+            assert!(tail.is_empty());
+            assert!(matches!(
+                frame,
+                AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(close)))
+                    if close.reply_code == 501
+            ));
         });
         let error = connect(address, query).await.unwrap_err();
         assert_frame_too_large(&error, u64::from(agreed), u64::from(agreed) + 1);
@@ -347,8 +360,10 @@ async fn an_incoming_frame_over_a_low_proposal_is_refused_before_tune() {
                 .write_all(&oversized_prefix(ceiling + 1))
                 .await
                 .unwrap();
+            // Before Open the client closes without writing anything.
             let mut rest = Vec::new();
             let _ = stream.read_to_end(&mut rest).await;
+            assert!(rest.is_empty());
         });
         let error = connect(address, query).await.unwrap_err();
         assert_frame_too_large(&error, u64::from(ceiling), u64::from(ceiling) + 1);
