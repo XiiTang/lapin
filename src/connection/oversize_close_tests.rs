@@ -103,16 +103,26 @@ impl Peer {
         self.lock().read_polls
     }
 
-    /// The whole frames the client wrote after its protocol header.
+    /// The whole frames the client has written so far after its protocol
+    /// header; a frame still being written is left out.
     fn frames(&self) -> Vec<AMQPFrame> {
         let script = self.lock();
-        frames(script.written.get(8..).unwrap_or_default())
+        let mut bytes = script.written.get(8..).unwrap_or_default();
+        let mut frames = Vec::new();
+        while let Ok((rest, frame)) = parse_frame(bytes) {
+            frames.push(frame);
+            bytes = rest;
+        }
+        frames
     }
 }
 
-fn frames(mut bytes: &[u8]) -> Vec<AMQPFrame> {
+/// Exactly the frames `bytes` holds: no partial frame or stray byte.
+#[track_caller]
+fn whole_frames(mut bytes: &[u8]) -> Vec<AMQPFrame> {
     let mut frames = Vec::new();
-    while let Ok((rest, frame)) = parse_frame(bytes) {
+    while !bytes.is_empty() {
+        let (rest, frame) = parse_frame(bytes).expect("only whole frames");
         frames.push(frame);
         bytes = rest;
     }
@@ -237,7 +247,10 @@ struct Client {
     peer: Peer,
     status: ConnectionStatus,
     parse_attempts: Arc<AtomicUsize>,
-    loop_passes: Arc<AtomicUsize>,
+    readable_passes: Arc<AtomicUsize>,
+    rpc: crate::internal_rpc::InternalRPCHandle,
+    /// The output length once Open was wholly written.
+    opened_at: usize,
     driver: ConnectionDriver,
     handshake: tokio::task::JoinHandle<Result<Connection>>,
 }
@@ -256,13 +269,16 @@ impl Client {
         .unwrap();
         let status = conn.status.clone();
         let parse_attempts = conn.configuration.negotiated_config.parse_attempts.clone();
-        let loop_passes = conn.configuration.negotiated_config.loop_passes.clone();
+        let readable_passes = conn.configuration.negotiated_config.readable_passes.clone();
+        let rpc = conn.internal_rpc.clone();
         let handshake = tokio::spawn(conn.start(channel0));
         Self {
             peer,
             status,
             parse_attempts,
-            loop_passes,
+            readable_passes,
+            rpc,
+            opened_at: 0,
             driver,
             handshake,
         }
@@ -296,7 +312,7 @@ impl Client {
     }
 
     /// Start, Tune, and the client's TuneOk and Open wholly written.
-    async fn opened(&self) {
+    async fn opened(&mut self) {
         self.started().await;
         self.tune();
         until(|| self.peer.frames().len() == 3).await;
@@ -304,6 +320,7 @@ impl Client {
             self.peer.frames()[2],
             AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Open(_)))
         ));
+        self.opened_at = self.peer.written();
     }
 
     async fn established(mut self) -> (Self, Connection) {
@@ -320,13 +337,14 @@ impl Client {
         self.parse_attempts.load(Ordering::Acquire)
     }
 
-    fn loop_passes(&self) -> usize {
-        self.loop_passes.load(Ordering::Acquire)
+    fn readable_passes(&self) -> usize {
+        self.readable_passes.load(Ordering::Acquire)
     }
 
-    /// What the client wrote after its handshake frames.
+    /// Exactly the frames the client wrote after Open.
+    #[track_caller]
     fn after_handshake(&self) -> Vec<AMQPFrame> {
-        self.peer.frames().split_off(3)
+        whole_frames(&self.peer.lock().written[self.opened_at..])
     }
 
     async fn join(self) {
@@ -387,25 +405,30 @@ async fn an_oversized_known_frame_is_answered_with_close_501() {
 async fn a_held_refusal_reads_and_parses_nothing_until_its_close_is_written() {
     let (client, _connection) = Client::new().established().await;
     let written = client.peer.written();
+    let parsed = client.parse_attempts();
     client.peer.set_write_cap(Some(written));
     client.peer.send(prefix(1, CEILING + 1), false);
     until(|| client.status.rejection().is_some() && client.peer.write_held()).await;
+    // The prefix was parsed once, and admitted once.
+    assert_eq!(client.parse_attempts(), parsed + 1);
     let read_polls = client.peer.read_polls();
-    let parse_attempts = client.parse_attempts();
-    let passes = client.loop_passes();
     // More input arrives with spare receive capacity: the read waker the
-    // loop saved wakes it, and a pass of the loop processes that wake.
+    // loop saved marks the socket readable, and a whole pass of the loop
+    // that applied that readable event finishes with the write still held.
     assert!(client.peer.lock().read_waker.is_some());
+    let readable_passes = client.readable_passes();
     client.peer.send(vec![0; 64], false);
-    until(|| client.loop_passes() > passes).await;
+    until(|| client.readable_passes() > readable_passes).await;
+    assert!(client.peer.write_held());
     assert_eq!(client.peer.read_polls(), read_polls);
-    assert_eq!(client.parse_attempts(), parse_attempts);
+    assert_eq!(client.parse_attempts(), parsed + 1);
     assert_eq!(client.peer.written(), written);
     assert!(!client.status.errored());
     client.peer.set_write_cap(None);
     let error = ended(&client.status).await;
     assert_frame_too_large(&error, CEILING + 1);
     assert_one_close_501(&client.after_handshake(), CEILING + 1);
+    assert_eq!(client.parse_attempts(), parsed + 1);
     client.join().await;
 }
 
@@ -433,11 +456,12 @@ async fn a_prefix_with_end_of_input_keeps_the_boundary() {
     // In place of Tune, before Open is written: nothing, and the typed end.
     let mut client = Client::new();
     client.started().await;
+    let written = client.peer.written();
     client.peer.send(prefix(1, CEILING + 1), true);
     let error = ends(&mut client.handshake).await.unwrap().unwrap_err();
     assert_frame_too_large(&error, CEILING + 1);
     assert!(client.status.rejection().is_none());
-    assert_eq!(client.peer.frames().len(), 1);
+    assert_eq!(client.peer.written(), written);
     client.join().await;
 }
 
@@ -445,21 +469,46 @@ async fn a_prefix_with_end_of_input_keeps_the_boundary() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_refusal_write_keeps_the_frame_size_end() {
     let (client, _connection) = Client::new().established().await;
-    client.peer.set_write_cap(Some(client.peer.written()));
+    let written = client.peer.written();
+    client.peer.set_write_cap(Some(written));
     client.peer.send(prefix(1, CEILING + 1), false);
     until(|| client.status.rejection().is_some() && client.peer.write_held()).await;
     client.peer.fail_writes();
     let error = ended(&client.status).await;
     assert_frame_too_large(&error, CEILING + 1);
-    assert_one_close_501(&frames(&client.peer.lock().attempted), CEILING + 1);
-    assert!(client.after_handshake().is_empty());
+    assert_one_close_501(&whole_frames(&client.peer.lock().attempted), CEILING + 1);
+    assert_eq!(client.peer.written(), written);
     client.join().await;
 }
 
-/// Stopping the driver while the refusal's Close is pending retires the
+/// Stopping the driver while the RPC worker holds the refusal's command,
+/// before it has acted on it, retires the handshake with the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_before_the_worker_acts_on_the_refusal_ends_with_it() {
+    let mut client = Client::new();
+    client.opened().await;
+    let gate = crate::internal_rpc::RejectFrameGate::default();
+    *client.rpc.reject_frame_gate.lock().unwrap() = Some(gate.clone());
+    client.peer.send(prefix(1, CEILING + 1), false);
+    ends(gate.entered.notified()).await;
+    // The rejection is reserved and its command is with the worker; no Close
+    // was queued or written.
+    assert!(client.status.rejection().is_some());
+    assert!(!client.handshake.is_finished());
+    assert_eq!(client.peer.written(), client.opened_at);
+    client.driver.stop();
+    let error = ends(&mut client.handshake).await.unwrap().unwrap_err();
+    assert_frame_too_large(&error, CEILING + 1);
+    assert_frame_too_large(&client.status.error().unwrap(), CEILING + 1);
+    assert_eq!(client.peer.written(), client.opened_at);
+    gate.release.notify_one();
+    client.join().await;
+}
+
+/// Stopping the driver while the refusal's Close write is held retires the
 /// handshake with the refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stop_during_a_pending_refusal_ends_with_the_refusal() {
+async fn a_stop_during_a_held_refusal_write_ends_with_the_refusal() {
     let mut client = Client::new();
     client.opened().await;
     client.peer.set_write_cap(Some(client.peer.written()));
@@ -470,7 +519,7 @@ async fn a_stop_during_a_pending_refusal_ends_with_the_refusal() {
     let error = ends(&mut client.handshake).await.unwrap().unwrap_err();
     assert_frame_too_large(&error, CEILING + 1);
     assert_frame_too_large(&client.status.error().unwrap(), CEILING + 1);
-    assert!(client.after_handshake().is_empty());
+    assert_eq!(client.peer.written(), client.opened_at);
     client.join().await;
 }
 
@@ -486,11 +535,12 @@ async fn a_bad_frame_end_takes_precedence_over_the_size() {
     client.join().await;
 
     let (client, _connection) = Client::new().established().await;
+    let written = client.peer.written();
     client.peer.send(whole_frame(CEILING + 1, 0), false);
     let error = ended(&client.status).await;
     assert_frame_too_large(&error, CEILING + 1);
     assert!(client.status.rejection().is_none());
-    assert!(client.after_handshake().is_empty());
+    assert_eq!(client.peer.written(), written);
     client.join().await;
 }
 
@@ -499,24 +549,26 @@ async fn a_bad_frame_end_takes_precedence_over_the_size() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undefined_types_and_bad_ends_end_silently() {
     let (client, _connection) = Client::new().established().await;
+    let written = client.peer.written();
     client.peer.send(whole_frame(64, 0), false);
     let error = ended(&client.status).await;
     assert!(
         matches!(error.kind(), ErrorKind::ParsingError(_)),
         "{error}"
     );
-    assert!(client.after_handshake().is_empty());
+    assert_eq!(client.peer.written(), written);
     client.join().await;
 
     // The positive case's seven bytes with type 9, in one read.
     let (client, _connection) = Client::new().established().await;
+    let written = client.peer.written();
     client
         .peer
         .send(prefix(9, CEILING + 1)[..7].to_vec(), false);
     let error = ended(&client.status).await;
     assert_frame_too_large(&error, CEILING + 1);
     assert!(client.status.rejection().is_none());
-    assert!(client.after_handshake().is_empty());
+    assert_eq!(client.peer.written(), written);
     client.join().await;
 }
 
@@ -527,11 +579,12 @@ async fn the_refusal_starts_once_open_is_wholly_written() {
     // In place of Tune, after StartOk.
     let mut client = Client::new();
     client.started().await;
+    let written = client.peer.written();
     client.peer.send(prefix(1, CEILING + 1), false);
     let error = ends(&mut client.handshake).await.unwrap().unwrap_err();
     assert_frame_too_large(&error, CEILING + 1);
     assert!(client.status.rejection().is_none());
-    assert_eq!(client.peer.frames().len(), 1);
+    assert_eq!(client.peer.written(), written);
     client.join().await;
 
     // TuneOk written, Open held at its last byte.

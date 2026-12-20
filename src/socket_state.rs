@@ -14,6 +14,10 @@ pub(crate) struct SocketState {
     writable: bool,
     events: Receiver<()>,
     handle: SocketStateHandle,
+    /// How many readable events were applied, for tests of what the loop
+    /// does with a readable wake.
+    #[cfg(test)]
+    pub(crate) readable_applied: usize,
 }
 
 impl Default for SocketState {
@@ -23,6 +27,8 @@ impl Default for SocketState {
             readable: true,
             writable: true,
             events: receiver,
+            #[cfg(test)]
+            readable_applied: 0,
             handle: SocketStateHandle {
                 sender,
                 pending: Arc::new(AtomicU8::new(0)),
@@ -130,7 +136,13 @@ impl SocketState {
     fn handle_event(&mut self, event: SocketEvent) {
         trace!(?event, "Got event for socket");
         match event {
-            SocketEvent::Readable => self.readable = true,
+            SocketEvent::Readable => {
+                self.readable = true;
+                #[cfg(test)]
+                {
+                    self.readable_applied += 1;
+                }
+            }
             SocketEvent::Writable => self.writable = true,
             SocketEvent::Wake => {}
         }

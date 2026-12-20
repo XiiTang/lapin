@@ -531,6 +531,8 @@ impl<
         connection_killswitch: &KillSwitch,
     ) -> Result<()> {
         trace!("io_loop run");
+        #[cfg(test)]
+        let readable_applied = self.socket_state.readable_applied;
         self.poll_socket_events();
         if !self.ensure_setup()? {
             return Ok(());
@@ -567,9 +569,11 @@ impl<
             self.channels.paused_pass();
         }
         #[cfg(test)]
-        self.configuration
-            .loop_passes
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if self.socket_state.readable_applied != readable_applied {
+            self.configuration
+                .readable_passes
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         self.check_connection_state();
         trace!(
             can_read=%self.socket_state.readable(),

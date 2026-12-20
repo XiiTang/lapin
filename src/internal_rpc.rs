@@ -57,6 +57,17 @@ pub(crate) struct InternalRPCHandle {
     close_command_gap: Arc<std::sync::Mutex<Option<tests::CloseCommandGap>>>,
     #[cfg(test)]
     reply_poll_gap: Arc<std::sync::Mutex<Option<tests::ReplyPollGap>>>,
+    #[cfg(test)]
+    pub(crate) reject_frame_gate: Arc<std::sync::Mutex<Option<RejectFrameGate>>>,
+}
+
+/// Holds the RPC worker when it takes a RejectFrame command, before it acts
+/// on it.
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct RejectFrameGate {
+    pub(crate) entered: Arc<tokio::sync::Notify>,
+    pub(crate) release: Arc<tokio::sync::Notify>,
 }
 
 impl InternalRPCHandle {
@@ -542,6 +553,8 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
             close_command_gap: Default::default(),
             #[cfg(test)]
             reply_poll_gap: Default::default(),
+            #[cfg(test)]
+            reject_frame_gate: Default::default(),
         };
         Self {
             rpc,
@@ -628,6 +641,14 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                 break;
             }
             let command = queued.command.take().expect("queued RPC command");
+            #[cfg(test)]
+            if matches!(command, RejectFrame(..)) {
+                let gate = self.handle.reject_frame_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+            }
             trace!("Handling internal RPC command");
             match command {
                 BasicAck(channel_id, delivery_tag, options, resolver, error) => {

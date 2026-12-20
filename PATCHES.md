@@ -249,7 +249,8 @@ Reassess the inherited write loss when an upstream release writes its
 requested Close. Regressions: `connection::oversize_close_tests` (each known
 type, a held write with a processed readable wake and no read or parse, prefix
 and end of input in one pass on both sides of Open, a failed write, a stop
-while pending, the bad-end precedence pair, the type-9 and bad-end controls,
+while the RPC worker holds the refusal's command and while its write is held,
+the bad-end precedence pair, the type-9 and bad-end controls,
 and the Open boundary with Open held at its last byte), and
 `connection::memory_limit_tests` (`an_oversized_frame_prefix_is_refused_without_growth`,
 `a_lower_tune_offer_governs_before_open_ok` with Close(501), and

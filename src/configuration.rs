@@ -123,9 +123,9 @@ pub(crate) struct NegotiatedConfig {
     /// How often the I/O loop tried to parse a frame.
     #[cfg(test)]
     pub(crate) parse_attempts: Arc<std::sync::atomic::AtomicUsize>,
-    /// How many passes the I/O loop finished.
+    /// How many I/O loop passes that applied a readable event finished.
     #[cfg(test)]
-    pub(crate) loop_passes: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) readable_passes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -154,7 +154,7 @@ impl NegotiatedConfig {
             #[cfg(test)]
             parse_attempts: Default::default(),
             #[cfg(test)]
-            loop_passes: Default::default(),
+            readable_passes: Default::default(),
             inner: Arc::new(RwLock::new(Inner {
                 frame_max: match uri.query.frame_max.unwrap_or_default() {
                     0 => 0,
