@@ -179,10 +179,12 @@ fn consumer_and_get_results_keep_their_tags_and_a_pending_get_reports_connection
     assert_eq!(message.data, b"get");
     assert!(later_get.try_wait().is_none());
     // Retirement cannot replace an already completed broker result.
-    channels.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+    channels.set_connection_error(
+        ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+    );
     assert_eq!(message.data, b"get");
     assert!(
-        matches!(later_get.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+        matches!(later_get.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
     );
 }
 
@@ -230,9 +232,11 @@ fn incomplete_deliveries_stay_pending_and_the_get_sink_receives_one_connection_e
     assert!(next(&mut consumer).is_pending());
     assert!(get.try_wait().is_none());
     drop(get);
-    channels.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+    channels.set_connection_error(
+        ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+    );
     assert!(
-        matches!(recv.try_recv(), Ok(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+        matches!(recv.try_recv(), Ok(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
     );
     assert!(recv.try_recv().is_err());
 }
@@ -245,7 +249,10 @@ fn a_queued_delivery_keeps_the_maximum_tag_after_channel_removal() {
     deliver(&channels, &channel, u64::MAX, "maximum");
     content(&channels, &channel, b"");
     channels
-        .remove(channel.id(), ErrorKind::MissingHeartbeatError.into())
+        .remove(
+            channel.id(),
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        )
         .unwrap();
     assert!(
         matches!(next(&mut consumer), Poll::Ready(Some(Ok(delivery))) if delivery.delivery_tag == u64::MAX)
@@ -260,9 +267,12 @@ fn reusing_a_channel_number_keeps_each_consumers_queued_delivery() {
     let mut old_consumer = consumer(&old, &rpc, "old", false);
     deliver(&channels, &old, 13, "old");
     content(&channels, &old, b"old body");
-    old.set_closed(ErrorKind::MissingHeartbeatError.into());
+    old.set_closed(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
     channels
-        .remove(old.id(), ErrorKind::MissingHeartbeatError.into())
+        .remove(
+            old.id(),
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        )
         .unwrap();
     let replacement = channel(&channels, &rpc);
     assert_eq!(replacement.id(), old.id());
@@ -289,12 +299,14 @@ fn completed_consumer_and_get_results_survive_connection_error() {
         .unwrap();
     get_ok(&channels, &channel, 15);
     content(&channels, &channel, b"candidate get");
-    channels.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+    channels.set_connection_error(
+        ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+    );
     assert!(
         matches!(next(&mut consumer), Poll::Ready(Some(Ok(delivery))) if delivery.delivery_tag == 13 && delivery.generation == 0 && delivery.data == b"old candidate")
     );
     assert!(
-        matches!(next(&mut consumer), Poll::Ready(Some(Err(error))) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+        matches!(next(&mut consumer), Poll::Ready(Some(Err(error))) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
     );
     let message = get.try_wait().unwrap().unwrap().unwrap();
     assert_eq!(message.delivery_tag, 15);

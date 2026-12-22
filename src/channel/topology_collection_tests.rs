@@ -169,7 +169,9 @@ fn disabled_collection_preserves_broker_results_routing_and_empty_recovery_snaps
         assert!(topology.queues.is_empty());
         assert_eq!(topology.consumers.len(), 1);
         if channel.recovery_config.0 {
-            channel.init_recovery(ErrorKind::MissingHeartbeatError.into());
+            channel.init_recovery(
+                ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+            );
             let snapshot = channel.update_recovery().unwrap();
             assert!(snapshot.exchanges.is_empty());
             assert!(snapshot.queues.is_empty());
@@ -257,7 +259,8 @@ fn native_recovery_uses_retained_queue_names_and_literal_bindings() {
             protocol::queue::BindOk {},
         )),
     );
-    channel.init_recovery(ErrorKind::MissingHeartbeatError.into());
+    channel
+        .init_recovery(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
     let mut recovery = pin!(recover(&channel));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(recovery.as_mut().poll(&mut cx).is_pending());
@@ -416,7 +419,8 @@ fn upstream_recovery_restores_the_existing_consumer_and_tag() {
             },
         )),
     );
-    channel.init_recovery(ErrorKind::MissingHeartbeatError.into());
+    channel
+        .init_recovery(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
     let mut recovery = pin!(channel.start_recovery());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(recovery.as_mut().poll(&mut cx).is_pending());

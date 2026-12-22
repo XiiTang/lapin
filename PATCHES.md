@@ -2246,3 +2246,20 @@ an eligible tag could otherwise reach a later publish, and a second
 complete Return would overwrite the first. Reject both as method
 violations and check the Connection.Close(505) write in
 `unsolicited_and_duplicate_returns_reject_the_method`.
+
+## Report the heartbeat receive threshold
+
+Upstream 4.13.0 checks for silence strictly longer than four half-intervals,
+clears the timer, trips the kill switch and queues a unit
+`MissingHeartbeatError`. Keep that order, the fork's read pause and restart,
+and the same error text and recovery policy. Carry the duration used in the
+comparison on the queued error. Boundless's `src/protocols/amqp/mod.rs`
+(`Native::lapin`) needs that limit to classify keepalive expiry even when
+the handshake result has yet to reach its task. The proposal can differ
+from the negotiated interval.
+
+The heartbeat regression
+`a_paused_read_skips_the_missing_heartbeat_check_and_restarts_it_at_resume`
+checks the error queued after resume against the threshold, with silence
+longer than the limit. Reassess when upstream exposes the firing threshold
+on this error.

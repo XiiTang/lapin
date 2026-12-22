@@ -2050,7 +2050,7 @@ mod partial_get_tests {
         ] {
             let (channel, _rpc) = channel();
             let (promise, budget) = partial(&channel);
-            let cause = ErrorKind::MissingHeartbeatError.into();
+            let cause = ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into();
             match path {
                 "closing" => channel.set_closing(None),
                 "closing_error" => channel.set_closing(Some(cause)),
@@ -2076,7 +2076,7 @@ mod partial_get_tests {
                 ));
             } else {
                 assert!(
-                    matches!(error.kind(), ErrorKind::MissingHeartbeatError),
+                    matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)),
                     "{path} lost the known cause: {error:?}"
                 );
             }
@@ -2094,7 +2094,9 @@ mod partial_get_tests {
         let (channel, _rpc) = channel();
         let (promise, budget) = partial(&channel);
         channel.basic_get_delivery.handle_body_frame(0, vec![3, 4]);
-        channel.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+        channel.set_connection_error(
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         let message = promise.try_wait().unwrap().unwrap().unwrap();
         assert_eq!(message.data, [1, 2, 3, 4]);
         assert!(budget.reserve(4).is_err());
@@ -2108,13 +2110,13 @@ mod partial_get_tests {
         let (promise, budget) = partial(&channel);
         channel
             .basic_get_delivery
-            .cancel(ErrorKind::MissingHeartbeatError.into());
+            .cancel(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
         channel
             .basic_get_delivery
             .cancel(ErrorKind::StaleGeneration.into());
         assert!(budget.reserve(4).is_ok());
         assert!(
-            matches!(promise.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+            matches!(promise.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
         );
         assert!(promise.try_wait().is_none());
     }
@@ -2218,9 +2220,10 @@ mod authentication_step_tests {
             );
             let step = channel.frames.find_connection_step(channel.id).unwrap();
             let (resolver, _) = step.into_connection_resolver();
-            resolver.reject(ErrorKind::MissingHeartbeatError.into());
+            resolver
+                .reject(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
             assert!(
-                matches!(overall.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+                matches!(overall.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
             );
         }
     }

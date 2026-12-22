@@ -329,13 +329,15 @@ mod tests {
         let status = ConnectionStatus::default();
         status.set_state(ConnectionState::Connected);
         assert!(status.error().is_none());
-        let first = Error::from(ErrorKind::MissingHeartbeatError);
+        let first = Error::from(ErrorKind::MissingHeartbeatError(
+            std::time::Duration::from_secs(2),
+        ));
         let second = Error::from(ErrorKind::ChannelsLimitReached);
         status.select_end(first);
         status.set_state(ConnectionState::Error);
         assert!(matches!(
             status.error().unwrap().kind(),
-            ErrorKind::MissingHeartbeatError
+            ErrorKind::MissingHeartbeatError(_)
         ));
         assert!(status.errored());
         // A new generation records its own first error.

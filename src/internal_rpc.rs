@@ -568,6 +568,18 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_connection_error(&self) -> Error {
+        self.rpc
+            .try_iter()
+            .flatten()
+            .find_map(|mut queued| match queued.command.take() {
+                Some(InternalCommand::SetConnectionError(error)) => Some(error),
+                _ => None,
+            })
+            .expect("a connection error was queued")
+    }
+
     pub(crate) fn handle(&self) -> InternalRPCHandle {
         self.handle.clone()
     }
@@ -1185,10 +1197,13 @@ mod tests {
 
     #[tokio::test]
     async fn rpc_error_completed_during_retirement_wins() {
-        let error = reply_completed_between_polls(Err(ErrorKind::MissingHeartbeatError.into()))
-            .await
-            .unwrap_err();
-        assert!(matches!(error.kind(), ErrorKind::MissingHeartbeatError));
+        let error = reply_completed_between_polls(Err(ErrorKind::MissingHeartbeatError(
+            Duration::from_secs(2),
+        )
+        .into()))
+        .await
+        .unwrap_err();
+        assert!(matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)));
     }
 
     #[tokio::test]
@@ -1242,7 +1257,7 @@ mod tests {
                 1 => resolver
                     .as_ref()
                     .unwrap()
-                    .reject(ErrorKind::MissingHeartbeatError.into()),
+                    .reject(ErrorKind::MissingHeartbeatError(Duration::from_secs(2)).into()),
                 2 => resolver
                     .as_ref()
                     .unwrap()
@@ -1270,7 +1285,7 @@ mod tests {
             0 => assert_eq!(result.unwrap(), if forward { 8 } else { 7 }),
             1 => assert!(matches!(
                 result.unwrap_err().kind(),
-                ErrorKind::MissingHeartbeatError
+                ErrorKind::MissingHeartbeatError(_)
             )),
             2 => assert!(
                 matches!(result.unwrap_err().kind(), ErrorKind::IOError(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
@@ -1319,7 +1334,9 @@ mod tests {
                 let (reply, reply_resolver) = Promise::new("RPC caller");
                 let complete = || {
                     if error {
-                        resolver.reject(ErrorKind::MissingHeartbeatError.into());
+                        resolver.reject(
+                            ErrorKind::MissingHeartbeatError(Duration::from_secs(2)).into(),
+                        );
                     } else {
                         resolver.resolve(7);
                     }
@@ -1341,7 +1358,7 @@ mod tests {
                 let result = recv.try_recv().unwrap();
                 if error {
                     assert!(
-                        matches!(result, Err(error) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+                        matches!(result, Err(error) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
                     );
                 } else {
                     assert!(matches!(result, Ok(7)));
@@ -1413,7 +1430,8 @@ mod tests {
         assert!(is_write_failure(&received.try_recv().unwrap()));
         assert!(status.errored());
         assert!(is_write_failure(&write.try_wait().unwrap().unwrap_err()));
-        channels.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+        channels
+            .set_connection_error(ErrorKind::MissingHeartbeatError(Duration::from_secs(2)).into());
         assert!(received.try_recv().is_err());
         assert!(is_write_failure(&status.error().unwrap()));
         for _ in 0..=64 {

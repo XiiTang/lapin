@@ -174,8 +174,8 @@ pub enum ErrorKind {
         observed: u64,
     },
 
-    /// The broker did not send a heartbeat within the negotiated timeout.
-    MissingHeartbeatError,
+    /// The broker was silent beyond the receive threshold carried here.
+    MissingHeartbeatError(std::time::Duration),
 }
 
 impl Error {
@@ -342,7 +342,7 @@ impl Error {
             | ErrorKind::OutboundLimitExceeded { .. }
             | ErrorKind::StaleGeneration => false,
 
-            ErrorKind::MissingHeartbeatError => true,
+            ErrorKind::MissingHeartbeatError(_) => true,
         }
     }
 }
@@ -415,7 +415,7 @@ impl fmt::Display for Error {
                 "AMQP outbound {limit:?} limit {maximum} exceeded: {observed}"
             ),
 
-            ErrorKind::MissingHeartbeatError => {
+            ErrorKind::MissingHeartbeatError(_) => {
                 write!(f, "no heartbeat received from server for too long")
             }
         }
@@ -499,7 +499,7 @@ impl PartialEq for Error {
             }
             (FutureCompleted, FutureCompleted) => true,
             (NoDefaultRuntime, NoDefaultRuntime) => true,
-            (MissingHeartbeatError, MissingHeartbeatError) => true,
+            (MissingHeartbeatError(a), MissingHeartbeatError(b)) => a == b,
 
             _ => false,
         }
@@ -520,7 +520,9 @@ mod equality_tests {
     fn every_error_kind_compares_equal_to_its_clone() {
         let errors = [
             Error::from(ErrorKind::AuthProviderError("failed".into())),
-            Error::from(ErrorKind::MissingHeartbeatError),
+            Error::from(ErrorKind::MissingHeartbeatError(
+                std::time::Duration::from_secs(2),
+            )),
             Error::from(io::Error::other("failed")),
             Error::from(ErrorKind::RuntimeShutdownError(Arc::new(io::Error::other(
                 "failed",

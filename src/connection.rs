@@ -808,7 +808,8 @@ mod tests {
     #[test]
     fn clear_connection_steps_rejects_all_handshake_stages() {
         let frames = Frames::default();
-        let error: Error = ErrorKind::MissingHeartbeatError.into();
+        let error: Error =
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into();
         let mut promises = Vec::new();
         for stage in 0..3 {
             let (conn, _, _) = create_connection();
@@ -847,7 +848,7 @@ mod tests {
         for promise in promises {
             assert!(matches!(
                 promise.try_wait().unwrap().unwrap_err().kind(),
-                ErrorKind::MissingHeartbeatError
+                ErrorKind::MissingHeartbeatError(_)
             ));
         }
         assert!(frames.connection_resolver(0).is_none());
@@ -878,7 +879,9 @@ mod tests {
         assert!(frames.pop().is_none());
         assert!(connecting.as_mut().poll(&mut cx).is_pending());
 
-        frames.clear_connection_steps(&ErrorKind::MissingHeartbeatError.into());
+        frames.clear_connection_steps(
+            &ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         assert!(matches!(
             connecting.as_mut().poll(&mut cx),
             Poll::Ready(Err(_))
@@ -912,14 +915,15 @@ mod tests {
         // reject the handshake now, not drop_frames_for_channel during recovery.
         drop(frames.pop().unwrap());
 
-        let error: Error = ErrorKind::MissingHeartbeatError.into();
+        let error: Error =
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into();
         channels.init_connection_recovery(error.clone());
 
         assert!(wake.0.load(Ordering::SeqCst));
         assert!(status.reconnecting());
         match connecting.as_mut().poll(&mut cx) {
             Poll::Ready(Err(actual)) => {
-                assert!(matches!(actual.kind(), ErrorKind::MissingHeartbeatError));
+                assert!(matches!(actual.kind(), ErrorKind::MissingHeartbeatError(_)));
             }
             other => panic!("expected the handshake to fail, got {other:?}"),
         }
@@ -981,7 +985,9 @@ mod tests {
         );
 
         // They must outlive the failure so that start_recovery can replay them.
-        channel.init_recovery(ErrorKind::MissingHeartbeatError.into());
+        channel.init_recovery(
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         assert_eq!(
             channel.status().qos(),
             ChannelQos {

@@ -245,15 +245,15 @@ mod tests {
         for _ in 0..EVENT_QUEUE_MESSAGES {
             events.sender().connection_unblocked();
         }
-        events
-            .sender()
-            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        events.sender().error(
+            crate::ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         assert!(!events.held());
         events.sender().send_flow(17, true);
         assert!(events.held());
-        events
-            .sender()
-            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        events.sender().error(
+            crate::ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         for _ in 0..EVENT_QUEUE_MESSAGES {
             assert!(matches!(
                 poll_once(listener.next()).await,
@@ -269,12 +269,12 @@ mod tests {
         ));
         assert!(!events.held());
         assert!(poll_once(listener.next()).await.is_none());
-        events
-            .sender()
-            .error(crate::ErrorKind::MissingHeartbeatError.into());
+        events.sender().error(
+            crate::ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         assert!(matches!(
             poll_once(listener.next()).await,
-            Some(Some(Event::Error(error))) if matches!(error.kind(), crate::ErrorKind::MissingHeartbeatError)
+            Some(Some(Event::Error(error))) if matches!(error.kind(), crate::ErrorKind::MissingHeartbeatError(_))
         ));
     }
 }

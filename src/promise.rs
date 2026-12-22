@@ -612,7 +612,10 @@ mod tests {
                     let (completion, resolver) = Completion::new("claimed Cancel");
                     resolver.observe_dispatch();
                     if implied {
-                        resolver.settle_cancel(ErrorKind::MissingHeartbeatError.into());
+                        resolver.settle_cancel(
+                            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2))
+                                .into(),
+                        );
                     } else {
                         resolver.resolve(());
                     }
@@ -717,7 +720,7 @@ mod tests {
         let (promise, resolver) = Completion::new("completed");
         resolver.resolve(7);
         assert!(matches!(promise.try_wait(), Some(Ok(7))));
-        resolver.reject(ErrorKind::MissingHeartbeatError.into());
+        resolver.reject(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
         assert!(promise.try_wait().is_none());
         drop(resolver);
         assert!(promise.try_wait().is_none());
@@ -727,11 +730,11 @@ mod tests {
     fn a_known_cause_wins_over_resolver_drop() {
         let (promise, resolver) = Completion::<()>::new("known error");
         let other = resolver.clone();
-        resolver.reject(ErrorKind::MissingHeartbeatError.into());
+        resolver.reject(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
         drop(resolver);
         drop(other);
         assert!(
-            matches!(promise.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+            matches!(promise.try_wait(), Some(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
         );
         assert!(promise.try_wait().is_none());
     }
@@ -755,7 +758,8 @@ mod tests {
             }
             assert!(matches!(recv.try_recv(), Ok(Ok(7))));
             resolver.resolve(8);
-            resolver.reject(ErrorKind::MissingHeartbeatError.into());
+            resolver
+                .reject(ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into());
             drop(resolver);
             assert!(recv.try_recv().is_err());
         }
@@ -788,13 +792,15 @@ mod tests {
             let (send, recv) = std::sync::mpsc::channel();
             drop(promise.with_sink(move |result| send.send(result).unwrap()));
             if known {
-                resolver.reject(ErrorKind::MissingHeartbeatError.into());
+                resolver.reject(
+                    ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+                );
             }
             drop(resolver);
             drop(other);
             let error = recv.try_recv().unwrap().unwrap_err();
             if known {
-                assert!(matches!(error.kind(), ErrorKind::MissingHeartbeatError));
+                assert!(matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)));
             } else {
                 assert!(
                     matches!(error.kind(), ErrorKind::IOError(cause) if cause.kind() == std::io::ErrorKind::BrokenPipe)

@@ -38,7 +38,9 @@ fn rpc_completion_reaches_the_sink_before_or_after_waiter_drop() {
         assert_eq!(queue.name().as_str(), "peer-name");
         assert_eq!(queue.message_count(), 7);
         assert_eq!(queue.consumer_count(), 3);
-        channel.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+        channel.set_connection_error(
+            ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+        );
         assert!(recv.try_recv().is_err());
     }
 }
@@ -88,7 +90,8 @@ fn get_completion_keeps_body_reservation_empty_and_error_results() {
                 _ => {
                     // The native owner cancels expected replies when a physical
                     // connection fails; this harness does not run its RPC pump.
-                    let error: Error = ErrorKind::MissingHeartbeatError.into();
+                    let error: Error =
+                        ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into();
                     channel.set_connection_error(error.clone());
                     channel.frames.clear_expected_replies(channel.id, error);
                 }
@@ -109,14 +112,16 @@ fn get_completion_keeps_body_reservation_empty_and_error_results() {
                     assert_eq!(message.data, [1, 2, 3, 4]);
                     let budget = channel.configuration.budget.as_ref().unwrap();
                     assert!(budget.reserve(1).is_err());
-                    channel.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+                    channel.set_connection_error(
+                        ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+                    );
                     assert_eq!(message.data, [1, 2, 3, 4]);
                     drop(message);
                     assert!(budget.reserve(4).is_ok());
                 }
                 1 => assert!(matches!(result, Ok(None))),
                 _ => assert!(
-                    matches!(result, Err(error) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+                    matches!(result, Err(error) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
                 ),
             }
             assert!(recv.try_recv().is_err());
@@ -139,7 +144,9 @@ fn confirm_completion_keeps_ack_nack_returned_message_and_error() {
                 .with_sink(move |result| send.send(result).unwrap());
             let reply = || {
                 if outcome == 2 {
-                    channel.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+                    channel.set_connection_error(
+                        ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+                    );
                     return;
                 }
                 channel
@@ -187,7 +194,7 @@ fn confirm_completion_keeps_ack_nack_returned_message_and_error() {
             let result = recv.try_recv().unwrap();
             if outcome == 2 {
                 assert!(
-                    matches!(result, Err(error) if matches!(error.kind(), ErrorKind::MissingHeartbeatError))
+                    matches!(result, Err(error) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)))
                 );
             } else {
                 let confirmation = result.unwrap();
@@ -276,12 +283,12 @@ fn split_publish_observes_the_last_write_even_before_dispatch_returns() {
         );
         if blocked {
             assert!(matches!(written.try_recv(), Err(mpsc::TryRecvError::Empty)));
-            channel
-                .frames
-                .drop_pending(ErrorKind::MissingHeartbeatError.into());
+            channel.frames.drop_pending(
+                ErrorKind::MissingHeartbeatError(std::time::Duration::from_secs(2)).into(),
+            );
             assert!(matches!(
                 written.try_recv(),
-                Ok(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError)
+                Ok(Err(error)) if matches!(error.kind(), ErrorKind::MissingHeartbeatError(_))
             ));
         }
     }
@@ -328,7 +335,12 @@ fn split_publish_keeps_confirm_on_write_failure() {
                             if write_ok {
                                 sending.resolve();
                             } else {
-                                sending.reject(ErrorKind::MissingHeartbeatError.into());
+                                sending.reject(
+                                    ErrorKind::MissingHeartbeatError(
+                                        std::time::Duration::from_secs(2),
+                                    )
+                                    .into(),
+                                );
                             }
                         }
                     };
@@ -366,7 +378,7 @@ fn split_publish_keeps_confirm_on_write_failure() {
                     let written = write_recv.try_recv().unwrap();
                     assert_eq!(written.is_ok(), write_ok);
                     if let Err(error) = written {
-                        assert!(matches!(error.kind(), ErrorKind::MissingHeartbeatError));
+                        assert!(matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)));
                     }
                     // The legacy consumer cannot take the split owner's verdict or return.
                     assert!(channel.returned_messages.drain().is_empty());

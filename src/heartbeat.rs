@@ -129,14 +129,14 @@ impl Inner {
 
         // The value stored in timeout is half the configured heartbeat value as the spec recommends to send heartbeats at twice the configured pace.
         // The specs tells us to close the connection after twice the configured interval has passed.
-        if !self.paused && Instant::now().duration_since(self.last_read) > timeout.saturating_mul(4)
-        {
+        let threshold = timeout.saturating_mul(4);
+        if !self.paused && Instant::now().duration_since(self.last_read) > threshold {
             error!(
                 "We haven't received anything from the server for too long, closing connection."
             );
             self.timeout = None;
             killswitch.kill();
-            internal_rpc.set_connection_error(ErrorKind::MissingHeartbeatError.into());
+            internal_rpc.set_connection_error(ErrorKind::MissingHeartbeatError(threshold).into());
             return None;
         }
 
@@ -204,7 +204,7 @@ mod tests {
             status,
         );
         let handle = rpc.handle();
-        let timeout = Duration::from_millis(500);
+        let timeout = Duration::from_millis(1500);
         let silent = timeout.saturating_mul(5);
         let killswitch = KillSwitch::default();
         let mut inner = Inner {
@@ -222,5 +222,9 @@ mod tests {
         inner.last_read -= silent;
         assert!(inner.poll_timeout(&handle, &killswitch).is_none());
         assert!(killswitch.killed());
+        assert!(matches!(
+            rpc.take_connection_error().kind(),
+            ErrorKind::MissingHeartbeatError(limit) if *limit == Duration::from_secs(6)
+        ));
     }
 }
