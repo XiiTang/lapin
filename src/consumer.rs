@@ -251,8 +251,12 @@ impl Consumer {
     }
 
     pub(crate) fn drop_prefetched_messages(&self) {
-        self.lock_inner()
-            .drop_prefetched_messages(self.status.delegate());
+        // The broker already considers no_ack deliveries acknowledged: they
+        // are neither redelivered nor settled again, so keep them.
+        if !self.options.no_ack {
+            self.lock_inner()
+                .drop_prefetched_messages(self.status.delegate());
+        }
     }
 
     pub(crate) fn start_cancel(&self) {
@@ -488,6 +492,14 @@ mod test {
     }
 
     fn create_consumer(tag: &str, queue: &str) -> Consumer {
+        create_consumer_with_options(tag, queue, BasicConsumeOptions::default())
+    }
+
+    fn create_consumer_with_options(
+        tag: &str,
+        queue: &str,
+        options: BasicConsumeOptions,
+    ) -> Consumer {
         let uri = AMQPUri::default();
         let status = ConnectionStatus::new(&uri);
         let runtime = runtime::default_runtime().unwrap();
@@ -507,7 +519,7 @@ mod test {
             internal_rpc.handle(),
             None,
             queue.into(),
-            BasicConsumeOptions::default(),
+            options,
             FieldTable::default(),
         )
     }
@@ -560,6 +572,45 @@ mod test {
                 Pin::new(&mut next).poll(&mut cx),
                 Poll::Ready(Some(Err(ErrorKind::ChannelsLimitReached.into())))
             );
+        }
+    }
+
+    #[test]
+    fn dropping_prefetched_messages_keeps_no_ack_deliveries() {
+        let waker = Waker::from(Arc::new(Counter(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+
+        for no_ack in [false, true] {
+            let mut consumer = create_consumer_with_options(
+                "test-consumer",
+                "test",
+                BasicConsumeOptions {
+                    no_ack,
+                    ..BasicConsumeOptions::default()
+                },
+            );
+            consumer.start_new_delivery(Delivery::new(
+                1,
+                1,
+                "".into(),
+                "test".into(),
+                false,
+                None,
+                ErrorHolder::default(),
+            ));
+            consumer.handle_content_header_frame(0, BasicProperties::default());
+
+            consumer.drop_prefetched_messages();
+
+            let mut next = consumer.next();
+            match Pin::new(&mut next).poll(&mut cx) {
+                Poll::Ready(Some(Ok(delivery))) => {
+                    assert!(no_ack, "a delivery awaiting acknowledgement was kept");
+                    assert_eq!(delivery.delivery_tag, 1);
+                }
+                Poll::Pending => assert!(!no_ack, "a no_ack delivery was dropped"),
+                poll => panic!("unexpected poll result: {poll:?}"),
+            }
         }
     }
 }
