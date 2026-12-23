@@ -3,8 +3,8 @@
 //! Checks the reply to a consumer cancellation sent by the server with
 //! `nowait`: a server advertising the `accept_consumer_cancel_ok` capability
 //! (RabbitMQ 4.3 and later, when a delivery times out) waits for a
-//! `Basic.CancelOk` before it releases the consumer tag. Other servers get no
-//! reply, as AMQP 0-9-1 says for `nowait`.
+//! `Basic.CancelOk` before it releases the consumer tag, so the reply must
+//! come before a consumer reusing the tag. Other servers get no reply.
 //!
 //! Runs against a fake broker.
 
@@ -54,8 +54,8 @@ fn read_method(stream: &mut TcpStream) -> AMQPClass {
 }
 
 /// Runs the handshake, opens channel 1 and accepts a consumer, then cancels
-/// it with `nowait`. Returns the first method the client sends afterwards.
-fn broker(listener: TcpListener, accept_cancel_ok: bool) -> AMQPClass {
+/// it with `nowait`.
+fn broker(listener: TcpListener, accept_cancel_ok: bool) -> Vec<AMQPClass> {
     let (mut stream, _) = listener.accept().unwrap();
     stream.set_nonblocking(false).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -138,11 +138,29 @@ fn broker(listener: TcpListener, accept_cancel_ok: bool) -> AMQPClass {
         ),
     );
 
-    let reply = read_method(&mut stream);
-    // Let the client close.
-    let mut method = reply.clone();
+    // The client consumes again with the same tag once the first consumer
+    // has ended: return what it sends until then.
+    let mut sent = Vec::new();
     loop {
-        match method {
+        let method = read_method(&mut stream);
+        let consume = matches!(method, AMQPClass::Basic(basic::AMQPMethod::Consume(_)));
+        sent.push(method);
+        if consume {
+            break;
+        }
+    }
+    send(
+        &mut stream,
+        AMQPFrame::Method(
+            1,
+            AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+                consumer_tag: "consumer".into(),
+            })),
+        ),
+    );
+    // Let the client close.
+    loop {
+        match read_method(&mut stream) {
             AMQPClass::Channel(channel::AMQPMethod::Close(_)) => send(
                 &mut stream,
                 AMQPFrame::Method(
@@ -159,12 +177,13 @@ fn broker(listener: TcpListener, accept_cancel_ok: bool) -> AMQPClass {
             }
             _ => {}
         }
-        method = read_method(&mut stream);
     }
-    reply
+    sent
 }
 
-async fn cancel_by_server(accept_cancel_ok: bool) -> AMQPClass {
+/// Returns the methods the client sends after the server cancels its
+/// consumer, up to and including the Basic.Consume that reuses the tag.
+async fn cancel_by_server(accept_cancel_ok: bool) -> Vec<AMQPClass> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("amqp://{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || broker(listener, accept_cancel_ok));
@@ -173,48 +192,52 @@ async fn cancel_by_server(accept_cancel_ok: bool) -> AMQPClass {
         .await
         .unwrap();
     let channel = connection.create_channel().await.unwrap();
-    let mut consumer = channel
-        .basic_consume(
+    let consume = || {
+        channel.basic_consume(
             "queue".into(),
             "consumer".into(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
         )
-        .await
-        .unwrap();
+    };
+    let mut consumer = consume().await.unwrap();
     let end = tokio::time::timeout(TIMEOUT, consumer.next())
         .await
         .expect("the consumer was not cancelled");
     assert!(end.is_none());
-    // A reply is sent after the consumer ends: give it the time to leave
-    // before the close.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(TIMEOUT, consume())
+        .await
+        .expect("the second basic.consume hung")
+        .unwrap();
     connection.close(200, "bye".into()).await.unwrap();
-    server.join().unwrap()
+    tokio::task::spawn_blocking(move || server.join().unwrap())
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
 async fn nowait_cancel_is_answered_when_the_server_accepts_cancel_ok() {
-    let reply = cancel_by_server(true).await;
+    let sent = cancel_by_server(true).await;
     assert!(
         matches!(
-            &reply,
-            AMQPClass::Basic(basic::AMQPMethod::CancelOk(cancel_ok))
-                if cancel_ok.consumer_tag.as_str() == "consumer"
+            sent.as_slice(),
+            [
+                AMQPClass::Basic(basic::AMQPMethod::CancelOk(cancel_ok)),
+                AMQPClass::Basic(basic::AMQPMethod::Consume(_)),
+            ] if cancel_ok.consumer_tag.as_str() == "consumer"
         ),
-        "unexpected reply: {reply:?}"
+        "unexpected methods: {sent:?}"
     );
 }
 
 #[tokio::test]
 async fn nowait_cancel_is_not_answered_otherwise() {
-    let reply = cancel_by_server(false).await;
+    let sent = cancel_by_server(false).await;
     assert!(
         matches!(
-            &reply,
-            AMQPClass::Channel(channel::AMQPMethod::Close(_))
-                | AMQPClass::Connection(connection::AMQPMethod::Close(_))
+            sent.as_slice(),
+            [AMQPClass::Basic(basic::AMQPMethod::Consume(_))]
         ),
-        "unexpected reply: {reply:?}"
+        "unexpected methods: {sent:?}"
     );
 }

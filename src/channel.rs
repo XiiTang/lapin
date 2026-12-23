@@ -1380,12 +1380,23 @@ impl Channel {
     }
 
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        self.deregister_consumer(method.consumer_tag.as_str());
-        if !method.nowait || self.connection_status.accept_consumer_cancel_ok() {
-            let channel = self.clone();
-            self.internal_rpc
-                .spawn(async move { channel.basic_cancel_ok(method.consumer_tag).await });
+        let consumer_tag = method.consumer_tag;
+        if method.nowait && !self.connection_status.accept_consumer_cancel_ok() {
+            self.deregister_consumer(consumer_tag.as_str());
+            return Ok(());
         }
+        // The consumer ends once the reply is sent, so that a consumer reusing
+        // its tag comes after it.
+        let channel = self.clone();
+        self.internal_rpc.spawn(async move {
+            // A channel that is closing cannot send the reply, and does not
+            // need to: the close cancels the consumer too.
+            if let Err(error) = channel.basic_cancel_ok(consumer_tag.clone()).await {
+                trace!(%error, "basic.cancel-ok not sent");
+            }
+            channel.deregister_consumer(consumer_tag.as_str());
+            Ok(())
+        });
         Ok(())
     }
 
