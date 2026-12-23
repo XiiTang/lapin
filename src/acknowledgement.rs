@@ -177,6 +177,24 @@ impl Inner {
     }
 
     fn complete_pending_before(&mut self, delivery_tag: DeliveryTag, success: bool) -> AMQPResult {
+        // A multiple ack or nack must not reach beyond the last published tag.
+        if self
+            .delivery_tag
+            .current()
+            .is_none_or(|current| delivery_tag > current)
+        {
+            return Err(AMQPError::new(
+                AMQPSoftError::PRECONDITIONFAILED.into(),
+                format!(
+                    "invalid multiple {} received for unpublished delivery_tag {} on channel {}, current is {:?}",
+                    if success { "ack" } else { "nack" },
+                    delivery_tag,
+                    self.channel_id,
+                    self.delivery_tag.current(),
+                )
+                .into(),
+            ));
+        }
         let tags = self
             .pending
             .keys()
@@ -261,6 +279,43 @@ mod tests {
         let error = Error::other("disconnected");
         acknowledgements.reset(error.clone());
         assert_eq!(second_waiter.try_wait(), Some(Err(error)));
+    }
+
+    #[test]
+    fn multiple_ack_or_nack_beyond_the_last_published_tag_is_refused() {
+        for success in [true, false] {
+            let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
+            let complete_before = |delivery_tag| {
+                if success {
+                    acknowledgements.ack_all_before(delivery_tag)
+                } else {
+                    acknowledgements.nack_all_before(delivery_tag)
+                }
+            };
+            let pending = || {
+                acknowledgements
+                    .lock_inner()
+                    .pending
+                    .keys()
+                    .copied()
+                    .collect::<Vec<_>>()
+            };
+            // Nothing published yet.
+            let error = complete_before(1).unwrap_err();
+            assert_eq!(error.get_id(), AMQPSoftError::PRECONDITIONFAILED.get_id());
+
+            let _first = acknowledgements.register_pending();
+            let _second = acknowledgements.register_pending();
+            let error = complete_before(3).unwrap_err();
+            assert_eq!(error.get_id(), AMQPSoftError::PRECONDITIONFAILED.get_id());
+            // Nothing was settled.
+            assert_eq!(pending(), [1, 2]);
+
+            complete_before(2).unwrap();
+            assert!(pending().is_empty());
+            // A bound whose confirms are already settled is still valid.
+            complete_before(2).unwrap();
+        }
     }
 
     #[test]
