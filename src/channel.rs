@@ -752,8 +752,11 @@ impl Channel {
     ) -> Result<()> {
         error!("Got a bad acknowledgement from server, closing channel");
         let channel = self.clone();
-        self.internal_rpc.spawn(async move {
-            channel
+        self.internal_rpc.spawn_infallible(async move {
+            // A channel exception: the connection and the other channels go
+            // on. The close fails if the channel is already closing, such as
+            // for an earlier bad acknowledgement.
+            if let Err(error) = channel
                 .do_channel_close(
                     error.get_id(),
                     error.get_message().clone(),
@@ -761,8 +764,10 @@ impl Channel {
                     method_id,
                 )
                 .await
+            {
+                trace!(%error, "channel.close for a bad acknowledgement failed");
+            }
         });
-        // A channel exception: the connection and the other channels go on.
         Ok(())
     }
 

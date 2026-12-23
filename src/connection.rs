@@ -831,10 +831,13 @@ mod tests {
             channel.set_state(ChannelState::Connected);
             channel.status().set_confirm();
             // Nothing was published: the tag is unknown. The channel is closed
-            // with 406, but the IO loop must not fail the connection.
-            let frame = AMQPFrame::Method(channel.id(), AMQPClass::Basic(method));
-            let description = format!("{frame:?}");
-            assert!(channels.handle_frame(frame).is_ok(), "{description}");
+            // with 406, but the IO loop must not fail the connection, also for
+            // a second one before the close is done.
+            for _ in 0..2 {
+                let frame = AMQPFrame::Method(channel.id(), AMQPClass::Basic(method.clone()));
+                let description = format!("{frame:?}");
+                assert!(channels.handle_frame(frame).is_ok(), "{description}");
+            }
         }
     }
 
