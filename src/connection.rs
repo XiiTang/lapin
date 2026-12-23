@@ -803,6 +803,42 @@ mod tests {
     }
 
     #[test]
+    fn invalid_publisher_acknowledgements_do_not_fail_the_connection() {
+        let methods = [
+            basic::AMQPMethod::Ack(basic::Ack {
+                delivery_tag: 1,
+                multiple: false,
+            }),
+            basic::AMQPMethod::Ack(basic::Ack {
+                delivery_tag: 1,
+                multiple: true,
+            }),
+            basic::AMQPMethod::Nack(basic::Nack {
+                delivery_tag: 1,
+                multiple: false,
+                requeue: false,
+            }),
+            basic::AMQPMethod::Nack(basic::Nack {
+                delivery_tag: 1,
+                multiple: true,
+                requeue: false,
+            }),
+        ];
+        for method in methods {
+            let (conn, channels, _) = create_connection();
+            conn.configuration.negotiated_config.set_channel_max(1);
+            let channel = channels.create(conn.closer.clone()).unwrap();
+            channel.set_state(ChannelState::Connected);
+            channel.status().set_confirm();
+            // Nothing was published: the tag is unknown. The channel is closed
+            // with 406, but the IO loop must not fail the connection.
+            let frame = AMQPFrame::Method(channel.id(), AMQPClass::Basic(method));
+            let description = format!("{frame:?}");
+            assert!(channels.handle_frame(frame).is_ok(), "{description}");
+        }
+    }
+
+    #[test]
     fn basic_consume_small_payload() {
         let _ = tracing_subscriber::fmt::try_init();
 

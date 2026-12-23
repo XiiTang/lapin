@@ -752,7 +752,6 @@ impl Channel {
     ) -> Result<()> {
         error!("Got a bad acknowledgement from server, closing channel");
         let channel = self.clone();
-        let err = error.clone();
         self.internal_rpc.spawn(async move {
             channel
                 .do_channel_close(
@@ -763,7 +762,8 @@ impl Channel {
                 )
                 .await
         });
-        Err(ErrorKind::ProtocolError(err).into())
+        // A channel exception: the connection and the other channels go on.
+        Ok(())
     }
 
     fn on_connection_close_ok_sent(&self, error: Error) {
