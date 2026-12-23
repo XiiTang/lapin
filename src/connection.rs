@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn frames_on_the_wrong_channel_close_the_connection() {
+    fn frames_on_the_wrong_channel_return_protocol_errors() {
         use amq_protocol::protocol::{channel, connection};
 
         let connection_close = || {

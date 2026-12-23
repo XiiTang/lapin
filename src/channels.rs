@@ -206,7 +206,12 @@ impl Channels {
                 // Connection methods belong to channel 0, and only to it.
                 let connection_method = matches!(method, AMQPClass::Connection(_));
                 if (channel_id == 0) != connection_method {
-                    error!(channel=%channel_id, ?method, "received method on the wrong channel");
+                    error!(
+                        channel=%channel_id,
+                        class_id=method.get_amqp_class_id(),
+                        method_id=method.get_amqp_method_id(),
+                        "received method on the wrong channel"
+                    );
                     let error = if connection_method {
                         AMQPError::new(
                             AMQPHardError::COMMANDINVALID.into(),
