@@ -28,6 +28,9 @@ pub struct Configuration {
 // A zero URI frame_max means no requested cap. Keep that case bounded so a
 // broker's unlimited offer cannot make an untrusted frame allocate gigabytes.
 pub(crate) const DEFAULT_FRAME_MAX: FrameSize = 16 * 1024 * 1024;
+// The frame-min-size of AMQP 0-9-1: a server offering less breaks the
+// negotiation. amq-protocol's FRAME_MIN_SIZE is RabbitMQ's 8192.
+pub(crate) const AMQP_FRAME_MIN_SIZE: FrameSize = 4096;
 
 impl Configuration {
     pub(crate) fn new(uri: &AMQPUri, options: ConnectionProperties) -> Self {

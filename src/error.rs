@@ -1,5 +1,8 @@
 use crate::{
-    ChannelState, ConnectionState, notifier::Notifier, protocol::AMQPError, types::ChannelId,
+    ChannelState, ConnectionState,
+    notifier::Notifier,
+    protocol::AMQPError,
+    types::{ChannelId, FrameSize},
 };
 use amq_protocol::{
     frame::{GenError, ParserError, ProtocolVersion},
@@ -33,6 +36,8 @@ pub enum ErrorKind {
     ChannelsLimitReached,
     /// The server only supports an AMQP version that this client does not speak.
     InvalidProtocolVersion(ProtocolVersion),
+    /// Connection.Tune offers a frame_max below the AMQP minimum frame size (4096).
+    InvalidFrameMax(FrameSize),
 
     /// An operation was attempted on a channel number that does not exist.
     InvalidChannel(ChannelId),
@@ -148,6 +153,7 @@ impl Error {
         match self.kind() {
             ErrorKind::ChannelsLimitReached => false,
             ErrorKind::InvalidProtocolVersion(_) => false,
+            ErrorKind::InvalidFrameMax(_) => false,
 
             ErrorKind::InvalidChannel(_) => true,
             ErrorKind::InvalidChannelState(..) => true,
@@ -183,6 +189,9 @@ impl fmt::Display for Error {
             ),
             ErrorKind::InvalidProtocolVersion(version) => {
                 write!(f, "the server only supports AMQP {version}")
+            }
+            ErrorKind::InvalidFrameMax(frame_max) => {
+                write!(f, "the server offered a frame_max of {frame_max} bytes")
             }
 
             ErrorKind::InvalidChannel(channel) => write!(f, "invalid channel: {channel}"),
@@ -245,6 +254,9 @@ impl PartialEq for Error {
             (ChannelsLimitReached, ChannelsLimitReached) => true,
             (InvalidProtocolVersion(left_inner), InvalidProtocolVersion(right_version)) => {
                 left_inner == right_version
+            }
+            (InvalidFrameMax(left_inner), InvalidFrameMax(right_inner)) => {
+                left_inner == right_inner
             }
 
             (InvalidChannel(left_inner), InvalidChannel(right_inner)) => left_inner == right_inner,

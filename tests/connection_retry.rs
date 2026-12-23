@@ -174,6 +174,77 @@ async fn unlimited_server_offer_keeps_buffers_bounded() {
 }
 
 #[tokio::test]
+async fn frame_max_offers_below_8192_are_answered_or_refused() {
+    for offer in [4096, 4095] {
+        let listener = listener();
+        let uri = format!("amqp://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            read_header(&mut stream);
+            send_start(&mut stream);
+            assert!(matches!(
+                read_method(&mut stream),
+                connection::AMQPMethod::StartOk(_)
+            ));
+            send_method(
+                &mut stream,
+                connection::AMQPMethod::Tune(connection::Tune {
+                    channel_max: 0,
+                    frame_max: offer,
+                    heartbeat: 0,
+                }),
+            );
+            if offer < 4096 {
+                // Refused before TuneOk: the client sends nothing more.
+                let mut byte = [0];
+                assert!(!matches!(stream.read(&mut byte), Ok(1)));
+                return;
+            }
+            match read_method(&mut stream) {
+                connection::AMQPMethod::TuneOk(tune) => assert_eq!(tune.frame_max, offer),
+                method => panic!("unexpected method: {method:?}"),
+            }
+            assert!(matches!(
+                read_method(&mut stream),
+                connection::AMQPMethod::Open(_)
+            ));
+            send_method(
+                &mut stream,
+                connection::AMQPMethod::OpenOk(connection::OpenOk {}),
+            );
+            assert!(matches!(
+                read_method(&mut stream),
+                connection::AMQPMethod::Close(_)
+            ));
+            send_method(
+                &mut stream,
+                connection::AMQPMethod::CloseOk(connection::CloseOk {}),
+            );
+        });
+
+        let result = tokio::time::timeout(
+            TIMEOUT,
+            Connection::connect_with_runtime(&uri, properties(0), Runtime::tokio_current()),
+        )
+        .await
+        .expect("connect hung");
+        if offer < 4096 {
+            assert!(matches!(
+                result.unwrap_err().kind(),
+                ErrorKind::InvalidFrameMax(frame_max) if *frame_max == offer
+            ));
+        } else {
+            let connection = result.unwrap();
+            assert_eq!(connection.configuration().frame_max(), offer);
+            connection.close(200, "done".into()).await.unwrap();
+        }
+        tokio::task::spawn_blocking(move || server.join().unwrap())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn outbound_handshake_frame_grows_past_initial_buffer() {
     let listener = listener();
     let uri = format!("amqp://{}", listener.local_addr().unwrap());

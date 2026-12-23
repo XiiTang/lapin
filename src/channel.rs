@@ -6,7 +6,7 @@ use crate::{
     basic_get_delivery::BasicGetDelivery,
     channel_closer::ChannelCloser,
     channel_receiver_state::DeliveryCause,
-    configuration::{NegotiatedConfig, RecoveryConfig},
+    configuration::{AMQP_FRAME_MIN_SIZE, NegotiatedConfig, RecoveryConfig},
     connection_closer::ConnectionCloser,
     connection_step::ConnectionStep,
     consumer::Consumer,
@@ -1000,6 +1000,11 @@ impl Channel {
         match step {
             ConnectionStep::StartOk(resolver, connection, _)
             | ConnectionStep::SecureOk(resolver, connection, _) => {
+                if (1..AMQP_FRAME_MIN_SIZE).contains(&method.frame_max) {
+                    let error = Error::from(ErrorKind::InvalidFrameMax(method.frame_max));
+                    resolver.reject(error.clone());
+                    return Err(error);
+                }
                 self.tune_connection_configuration(
                     method.channel_max,
                     method.frame_max,
