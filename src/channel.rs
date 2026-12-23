@@ -49,6 +49,17 @@ pub(crate) trait Sendable {
     fn check_sendable(&self) -> Result<()>;
 }
 
+fn server_accepts_consumer_cancel_ok(server_properties: &FieldTable) -> bool {
+    matches!(
+        server_properties.inner().get("capabilities"),
+        Some(AMQPValue::FieldTable(capabilities))
+            if matches!(
+                capabilities.inner().get("accept_consumer_cancel_ok"),
+                Some(AMQPValue::Boolean(true))
+            )
+    )
+}
+
 fn serialization_result<T>(result: std::result::Result<T, GenError>) -> Result<()> {
     result.map(|_| ()).map_err(Error::serialisation)
 }
@@ -865,6 +876,9 @@ impl Channel {
 
         match step {
             ConnectionStep::ProtocolHeader(resolver, mut connection) => {
+                self.connection_status.set_accept_consumer_cancel_ok(
+                    server_accepts_consumer_cancel_ok(&method.server_properties),
+                );
                 let configuration = connection.configuration_mut();
                 let auth_provider = configuration.auth_provider.clone();
                 let mechanism = auth_provider.mechanism();
@@ -1366,13 +1380,25 @@ impl Channel {
     }
 
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        self.deregister_consumer(method.consumer_tag.as_str());
-        if !method.nowait {
-            let channel = self.clone();
-            self.internal_rpc
-                .spawn(async move { channel.basic_cancel_ok(method.consumer_tag).await });
+        // Queue the reply before the consumer ends, so that a consumer reusing
+        // the tag comes after it. A closing channel does not send it.
+        if (!method.nowait || self.connection_status.accept_consumer_cancel_ok())
+            && self.status.connected()
+            && method.consumer_tag.check_sendable().is_ok()
+        {
+            self.send_basic_cancel_ok(method.consumer_tag.clone());
         }
+        self.deregister_consumer(method.consumer_tag.as_str());
         Ok(())
+    }
+
+    /// Queue `basic.cancel-ok` without waiting for it to be sent.
+    fn send_basic_cancel_ok(&self, consumer_tag: ShortString) {
+        let (_, resolver) = Promise::new("basic.cancel-ok");
+        let method = AMQPClass::Basic(protocol::basic::AMQPMethod::CancelOk(
+            protocol::basic::CancelOk { consumer_tag },
+        ));
+        self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
     }
 
     fn on_basic_cancel_ok_received(&self, method: protocol::basic::CancelOk) -> Result<()> {

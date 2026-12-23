@@ -66,7 +66,7 @@ impl Channel {
   {{#each protocol.classes as |class| ~}}
   {{#each class.methods as |method| ~}}
   {{#unless method.metadata.skip ~}}
-  {{#if method.c2s ~}}
+  {{#if method.c2s ~}}{{#unless method.metadata.manual_send ~}}
 {{include_more class.name method.name}}{{#unless method.metadata.require_wrapper ~}}{{#if method.is_reply ~}}{{#if method.metadata.internal ~}}pub(crate) {{/if ~}}{{else}}pub {{#if method.metadata.internal ~}}(crate) {{/if ~}}{{/if ~}}async fn {{else}}async fn do_{{/unless ~}}{{snake class.name false}}_{{snake method.name false}}(&self{{#unless method.ignore_args ~}}{{#each_argument method.arguments as |argument| ~}}{{#if @argument_is_value ~}}{{#unless argument.force_default ~}}, {{snake argument.name}}: {{argument.type}}{{/unless ~}}{{else}}{{#unless argument.ignore_flags ~}}, options: {{camel class.name}}{{camel method.name}}Options{{/unless ~}}{{/if ~}}{{/each_argument ~}}{{/unless ~}}{{#if method.metadata.extra_args ~}}{{#each method.metadata.extra_args as |arg| ~}}, {{arg.name}}: {{arg.type}}{{/each ~}}{{/if ~}}) -> Result<{{#if method.metadata.confirmation.type ~}}{{method.metadata.confirmation.type}}{{else}}(){{/if ~}}> {
     {{#unless class.metadata.channel0_only ~}}
     {{#if method.metadata.channel_init ~}}
@@ -168,7 +168,7 @@ impl Channel {
     promise.await
     {{/if ~}}
   }
-  {{/if ~}}
+  {{/unless ~}}{{/if ~}}
 
   {{#if method.s2c ~}}
   fn receive_{{snake class.name false}}_{{snake method.name false}}(&self, method: protocol::{{snake class.name}}::{{camel method.name}}) -> Result<()> {

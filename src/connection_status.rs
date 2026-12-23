@@ -111,6 +111,17 @@ impl ConnectionStatus {
         self.write().poison(err);
     }
 
+    pub(crate) fn set_accept_consumer_cancel_ok(&self, accept: bool) {
+        self.write().accept_consumer_cancel_ok = accept;
+    }
+
+    /// Whether the server advertised the `accept_consumer_cancel_ok`
+    /// capability: it then takes a `Basic.CancelOk` for a `Basic.Cancel` it
+    /// sent with `nowait`.
+    pub(crate) fn accept_consumer_cancel_ok(&self) -> bool {
+        self.read().accept_consumer_cancel_ok
+    }
+
     pub(crate) fn auto_close(&self) -> bool {
         [
             ConnectionState::Connecting,
@@ -185,6 +196,7 @@ struct StateInner {
     state: ConnectionState,
     blocked: bool,
     poison: Option<Error>,
+    accept_consumer_cancel_ok: bool,
 }
 
 impl StateInner {
