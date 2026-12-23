@@ -751,19 +751,33 @@ impl Channel {
         method_id: Identifier,
     ) -> Result<()> {
         error!("Got a bad acknowledgement from server, closing channel");
-        let channel = self.clone();
-        let err = error.clone();
-        self.internal_rpc.spawn(async move {
-            channel
-                .do_channel_close(
-                    error.get_id(),
-                    error.get_message().clone(),
-                    class_id,
-                    method_id,
-                )
-                .await
-        });
-        Err(ErrorKind::ProtocolError(err).into())
+        // A channel exception: the connection and the other channels go on.
+        // Frames are handled one at a time, so only the first bad
+        // acknowledgement closes the channel; a later one finds it closing.
+        if !self.status.connected() {
+            trace!(channel=%self.id, "channel already closing, ignoring the bad acknowledgement");
+            return Ok(());
+        }
+        self.before_channel_close();
+        let (_, resolver) = Promise::new("channel.close");
+        let method = AMQPClass::Channel(protocol::channel::AMQPMethod::Close(
+            protocol::channel::Close {
+                reply_code: error.get_id(),
+                reply_text: error.get_message().clone(),
+                class_id,
+                method_id,
+            },
+        ));
+        self.send_method_frame(
+            method,
+            Box::new(resolver.clone()),
+            Some(ExpectedReply(
+                Reply::ChannelCloseOk(resolver.clone()),
+                Box::new(resolver),
+            )),
+            None,
+        );
+        Ok(())
     }
 
     fn on_connection_close_ok_sent(&self, error: Error) {
