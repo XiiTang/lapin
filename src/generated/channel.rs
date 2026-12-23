@@ -614,21 +614,6 @@ impl Channel {
         }
         self.on_basic_cancel_received(method)
     }
-    /// Server confirmation that the consumer identified by the consumer tag has been cancelled.
-    async fn basic_cancel_ok(&self, consumer_tag: ShortString) -> Result<()> {
-        if !self.status.connected() {
-            return Err(self.status.state_error("basic.cancel-ok"));
-        }
-
-        consumer_tag.check_sendable()?;
-        let (promise, resolver) = Promise::new("basic.cancel-ok");
-        let method = AMQPClass::Basic(protocol::basic::AMQPMethod::CancelOk(
-            protocol::basic::CancelOk { consumer_tag },
-        ));
-
-        self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
-        promise.await
-    }
     fn receive_basic_cancel_ok(&self, method: protocol::basic::CancelOk) -> Result<()> {
         if !self.status.can_receive_messages() {
             return Err(self.status.state_error("basic.cancel-ok"));

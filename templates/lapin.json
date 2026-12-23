@@ -493,6 +493,11 @@
         }
       }
     },
+    "cancel-ok": {
+      "metadata": {
+        "manual_send": true
+      }
+    },
     "consume": {
       "metadata": {
         "require_wrapper": true,

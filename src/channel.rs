@@ -1380,24 +1380,25 @@ impl Channel {
     }
 
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        let consumer_tag = method.consumer_tag;
-        if method.nowait && !self.connection_status.accept_consumer_cancel_ok() {
-            self.deregister_consumer(consumer_tag.as_str());
-            return Ok(());
+        // Queue the reply before the consumer ends, so that a consumer reusing
+        // the tag comes after it. A closing channel does not send it.
+        if (!method.nowait || self.connection_status.accept_consumer_cancel_ok())
+            && self.status.connected()
+            && method.consumer_tag.check_sendable().is_ok()
+        {
+            self.send_basic_cancel_ok(method.consumer_tag.clone());
         }
-        // The consumer ends once the reply is sent, so that a consumer reusing
-        // its tag comes after it.
-        let channel = self.clone();
-        self.internal_rpc.spawn(async move {
-            // A channel that is closing cannot send the reply, and does not
-            // need to: the close cancels the consumer too.
-            if let Err(error) = channel.basic_cancel_ok(consumer_tag.clone()).await {
-                trace!(%error, "basic.cancel-ok not sent");
-            }
-            channel.deregister_consumer(consumer_tag.as_str());
-            Ok(())
-        });
+        self.deregister_consumer(method.consumer_tag.as_str());
         Ok(())
+    }
+
+    /// Queue `basic.cancel-ok` without waiting for it to be sent.
+    fn send_basic_cancel_ok(&self, consumer_tag: ShortString) {
+        let (_, resolver) = Promise::new("basic.cancel-ok");
+        let method = AMQPClass::Basic(protocol::basic::AMQPMethod::CancelOk(
+            protocol::basic::CancelOk { consumer_tag },
+        ));
+        self.send_method_frame(method, Box::new(resolver.clone()), None, Some(resolver));
     }
 
     fn on_basic_cancel_ok_received(&self, method: protocol::basic::CancelOk) -> Result<()> {

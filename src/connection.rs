@@ -803,6 +803,58 @@ mod tests {
     }
 
     #[test]
+    fn server_cancel_is_answered_only_when_accepted_and_the_channel_is_open() {
+        use crate::consumer::Consumer;
+
+        // (channel state, server accepts cancel-ok, nowait, reply expected)
+        let cases = [
+            (ChannelState::Connected, true, true, true),
+            (ChannelState::Connected, false, true, false),
+            (ChannelState::Connected, false, false, true),
+            (ChannelState::Closing, true, true, false),
+            (ChannelState::Closing, false, false, false),
+        ];
+        for (state, accept_cancel_ok, nowait, reply) in cases {
+            let (conn, channels, internal_rpc, frames) = create_connection_with_frames();
+            conn.configuration.negotiated_config.set_channel_max(1);
+            conn.status.set_accept_consumer_cancel_ok(accept_cancel_ok);
+            let channel = channels.create(conn.closer.clone()).unwrap();
+            channel.set_state(ChannelState::Connected);
+            let consumer_tag = ShortString::from("consumer-tag");
+            channel.register_consumer(
+                consumer_tag.clone(),
+                Consumer::new(
+                    consumer_tag.clone(),
+                    internal_rpc,
+                    None,
+                    "queue".into(),
+                    BasicConsumeOptions::default(),
+                    FieldTable::default(),
+                ),
+            );
+            channel.set_state(state);
+            let cancel = AMQPClass::Basic(basic::AMQPMethod::Cancel(basic::Cancel {
+                consumer_tag: consumer_tag.clone(),
+                nowait,
+            }));
+            channels
+                .handle_frame(AMQPFrame::Method(channel.id(), cancel))
+                .unwrap();
+            let case = format!("{state:?}, accept {accept_cancel_ok}, nowait {nowait}");
+            // The reply is queued by the time the consumer is gone.
+            assert!(channel.topology().consumers.is_empty(), "{case}");
+            match frames.pop().map(|frame| (*frame).clone()) {
+                Some(AMQPFrame::Method(_, AMQPClass::Basic(basic::AMQPMethod::CancelOk(ok)))) => {
+                    assert!(reply, "{case}: unexpected reply");
+                    assert_eq!(ok.consumer_tag, consumer_tag);
+                }
+                None => assert!(!reply, "{case}: no reply"),
+                Some(frame) => panic!("{case}: unexpected frame {frame:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn basic_consume_small_payload() {
         let _ = tracing_subscriber::fmt::try_init();
 
