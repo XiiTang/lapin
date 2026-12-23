@@ -203,6 +203,27 @@ impl Channels {
                 return Err(error);
             }
             AMQPFrame::Method(channel_id, method) => {
+                // Connection methods belong to channel 0, and only to it.
+                let connection_method = matches!(method, AMQPClass::Connection(_));
+                if (channel_id == 0) != connection_method {
+                    error!(channel=%channel_id, ?method, "received method on the wrong channel");
+                    let error = if connection_method {
+                        AMQPError::new(
+                            AMQPHardError::COMMANDINVALID.into(),
+                            format!("connection method received on channel {channel_id}").into(),
+                        )
+                    } else {
+                        AMQPError::new(
+                            AMQPHardError::CHANNELERROR.into(),
+                            "non-connection method received on channel 0".into(),
+                        )
+                    };
+                    return self.channel0.report_protocol_violation(
+                        error,
+                        method.get_amqp_class_id(),
+                        method.get_amqp_method_id(),
+                    );
+                }
                 self.receive_method(channel_id, method)?;
             }
             AMQPFrame::Heartbeat => {
@@ -234,6 +255,14 @@ impl Channels {
                         header.properties,
                     )?;
                 }
+            }
+            AMQPFrame::Body(0, _) => {
+                error!("received content body on channel 0");
+                let error = AMQPError::new(
+                    AMQPHardError::CHANNELERROR.into(),
+                    "content body frame received on channel 0".into(),
+                );
+                return self.channel0.report_protocol_violation(error, 0, 0);
             }
             AMQPFrame::Body(channel_id, payload) => {
                 self.handle_body_frame(channel_id, payload)?;
