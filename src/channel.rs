@@ -49,6 +49,17 @@ pub(crate) trait Sendable {
     fn check_sendable(&self) -> Result<()>;
 }
 
+fn server_accepts_consumer_cancel_ok(server_properties: &FieldTable) -> bool {
+    matches!(
+        server_properties.inner().get("capabilities"),
+        Some(AMQPValue::FieldTable(capabilities))
+            if matches!(
+                capabilities.inner().get("accept_consumer_cancel_ok"),
+                Some(AMQPValue::Boolean(true))
+            )
+    )
+}
+
 fn serialization_result<T>(result: std::result::Result<T, GenError>) -> Result<()> {
     result.map(|_| ()).map_err(Error::serialisation)
 }
@@ -865,6 +876,9 @@ impl Channel {
 
         match step {
             ConnectionStep::ProtocolHeader(resolver, mut connection) => {
+                self.connection_status.set_accept_consumer_cancel_ok(
+                    server_accepts_consumer_cancel_ok(&method.server_properties),
+                );
                 let configuration = connection.configuration_mut();
                 let auth_provider = configuration.auth_provider.clone();
                 let mechanism = auth_provider.mechanism();
@@ -1367,7 +1381,7 @@ impl Channel {
 
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
         self.deregister_consumer(method.consumer_tag.as_str());
-        if !method.nowait {
+        if !method.nowait || self.connection_status.accept_consumer_cancel_ok() {
             let channel = self.clone();
             self.internal_rpc
                 .spawn(async move { channel.basic_cancel_ok(method.consumer_tag).await });
