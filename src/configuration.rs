@@ -28,6 +28,9 @@ pub struct Configuration {
 // A zero URI frame_max means no requested cap. Keep that case bounded so a
 // broker's unlimited offer cannot make an untrusted frame allocate gigabytes.
 pub(crate) const DEFAULT_FRAME_MAX: FrameSize = 16 * 1024 * 1024;
+// The frame-min-size of AMQP 0-9-1: a server offering less breaks the
+// negotiation. amq-protocol's FRAME_MIN_SIZE is RabbitMQ's 8192.
+pub(crate) const AMQP_FRAME_MIN_SIZE: FrameSize = 4096;
 
 impl Configuration {
     pub(crate) fn new(uri: &AMQPUri, options: ConnectionProperties) -> Self {
@@ -156,13 +159,18 @@ impl NegotiatedConfig {
             (client, 0) => client,
             (client, server) => client.min(server),
         };
-        inner.frame_max = match (inner.requested_frame_max, frame_max) {
+        // A wish below the minimum frame size is raised to it, but the answer
+        // never exceeds what the server offers.
+        let requested_frame_max = match inner.requested_frame_max {
+            0 => 0,
+            client => client.max(protocol::constants::FRAME_MIN_SIZE),
+        };
+        inner.frame_max = match (requested_frame_max, frame_max) {
             (0, 0) => DEFAULT_FRAME_MAX,
             (0, server) => server.min(DEFAULT_FRAME_MAX),
             (client, 0) => client,
             (client, server) => client.min(server),
-        }
-        .max(protocol::constants::FRAME_MIN_SIZE);
+        };
         inner.heartbeat = match (inner.requested_heartbeat, heartbeat) {
             (0, server) => server,
             (client, 0) => client,
@@ -219,5 +227,25 @@ mod tests {
         assert_eq!(capped.channel_max(), 10);
         assert_eq!(capped.frame_max(), 8192);
         assert_eq!(capped.heartbeat(), 10);
+    }
+
+    #[test]
+    fn frame_max_never_exceeds_the_server_offer() {
+        let default = NegotiatedConfig::new(&AMQPUri::default());
+        default.negotiate(0, 4096, 0);
+        assert_eq!(default.frame_max(), 4096);
+        default.negotiate(0, 5000, 0);
+        assert_eq!(default.frame_max(), 5000);
+
+        let mut uri = AMQPUri::default();
+        uri.query.frame_max = Some(4096);
+        let small = NegotiatedConfig::new(&uri);
+        // A wish below the minimum frame size is raised to it.
+        small.negotiate(0, 0, 0);
+        assert_eq!(small.frame_max(), 8192);
+        small.negotiate(0, 65536, 0);
+        assert_eq!(small.frame_max(), 8192);
+        small.negotiate(0, 6000, 0);
+        assert_eq!(small.frame_max(), 6000);
     }
 }
