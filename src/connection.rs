@@ -803,6 +803,63 @@ mod tests {
     }
 
     #[test]
+    fn frames_on_the_wrong_channel_return_protocol_errors() {
+        use amq_protocol::protocol::{channel, connection};
+
+        let connection_close = || {
+            AMQPClass::Connection(connection::AMQPMethod::Close(connection::Close {
+                reply_code: 200,
+                reply_text: "bye".into(),
+                class_id: 0,
+                method_id: 0,
+            }))
+        };
+        let cases = [
+            // A connection method on an open channel, then on an unknown one.
+            (AMQPFrame::Method(1, connection_close()), 503),
+            (AMQPFrame::Method(2, connection_close()), 503),
+            (
+                AMQPFrame::Method(
+                    0,
+                    AMQPClass::Channel(channel::AMQPMethod::Close(channel::Close {
+                        reply_code: 200,
+                        reply_text: "bye".into(),
+                        class_id: 0,
+                        method_id: 0,
+                    })),
+                ),
+                504,
+            ),
+            (
+                AMQPFrame::Method(
+                    0,
+                    AMQPClass::Basic(basic::AMQPMethod::Deliver(basic::Deliver {
+                        consumer_tag: "consumer".into(),
+                        delivery_tag: 1,
+                        redelivered: false,
+                        exchange: "".into(),
+                        routing_key: "queue".into(),
+                    })),
+                ),
+                504,
+            ),
+            (AMQPFrame::Body(0, vec![1]), 504),
+        ];
+        for (frame, reply_code) in cases {
+            let (conn, channels, _) = create_connection();
+            conn.configuration.negotiated_config.set_channel_max(1);
+            let channel = channels.create(conn.closer.clone()).unwrap();
+            channel.set_state(ChannelState::Connected);
+            let description = format!("{frame:?}");
+            let error = channels.handle_frame(frame).unwrap_err();
+            assert!(
+                matches!(error.kind(), ErrorKind::ProtocolError(e) if e.get_id() == reply_code),
+                "{description}: {error}"
+            );
+        }
+    }
+
+    #[test]
     fn basic_consume_small_payload() {
         let _ = tracing_subscriber::fmt::try_init();
 
