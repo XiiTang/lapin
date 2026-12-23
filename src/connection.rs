@@ -461,7 +461,7 @@ mod tests {
     };
     use amq_protocol::{
         frame::AMQPContentHeader,
-        protocol::{AMQPClass, basic},
+        protocol::{AMQPClass, basic, channel},
     };
     use std::task::Poll;
 
@@ -825,7 +825,7 @@ mod tests {
             }),
         ];
         for method in methods {
-            let (conn, channels, _) = create_connection();
+            let (conn, channels, _, frames) = create_connection_with_frames();
             conn.configuration.negotiated_config.set_channel_max(1);
             let channel = channels.create(conn.closer.clone()).unwrap();
             channel.set_state(ChannelState::Connected);
@@ -833,11 +833,20 @@ mod tests {
             // Nothing was published: the tag is unknown. The channel is closed
             // with 406, but the IO loop must not fail the connection, also for
             // a second one before the close is done.
+            let description = format!("{method:?}");
             for _ in 0..2 {
                 let frame = AMQPFrame::Method(channel.id(), AMQPClass::Basic(method.clone()));
-                let description = format!("{frame:?}");
                 assert!(channels.handle_frame(frame).is_ok(), "{description}");
             }
+            let mut closes = Vec::new();
+            while let Some(frame) = frames.pop() {
+                if let AMQPFrame::Method(_, AMQPClass::Channel(channel::AMQPMethod::Close(close))) =
+                    &*frame
+                {
+                    closes.push(close.reply_code);
+                }
+            }
+            assert_eq!(closes, [406], "{description}");
         }
     }
 

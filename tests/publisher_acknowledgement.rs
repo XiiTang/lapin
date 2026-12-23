@@ -56,7 +56,7 @@ fn expect(stream: &mut TcpStream, what: &str, check: impl FnOnce(&AMQPClass) -> 
 }
 
 /// Runs the handshake, opens channel 1 with confirms, takes one publish and
-/// answers it with two acknowledgements of an unknown tag. Returns what the
+/// answers it with a multiple ack and a nack of a tag above it. Returns what the
 /// client sends from then on, up to its Connection.Close.
 fn broker(listener: TcpListener) -> Vec<(ChannelId, AMQPClass)> {
     let (mut stream, _) = listener.accept().unwrap();
@@ -126,7 +126,7 @@ fn broker(listener: TcpListener) -> Vec<(ChannelId, AMQPClass)> {
         id,
         AMQPClass::Basic(basic::AMQPMethod::Ack(basic::Ack {
             delivery_tag: 2,
-            multiple: false,
+            multiple: true,
         })),
     );
     send(
@@ -171,7 +171,7 @@ fn broker(listener: TcpListener) -> Vec<(ChannelId, AMQPClass)> {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_delivery_tag_closes_only_the_channel() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let uri = format!("amqp://{}", listener.local_addr().unwrap());
