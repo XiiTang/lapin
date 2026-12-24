@@ -335,6 +335,17 @@ This repair changes no Boundless API contract or observer mechanism.
 
 ## Settle a rejected frame's local close before retiring I/O (#378)
 
+Boundless AMQP 0-9-1 connect relies on the original protocol error even
+before Open. Upstream 4.13.0 and 4.13.1 request Close on malformed
+heartbeats and channel-zero headers, but I/O may stop before writing it.
+Making that write reliable here exposed a reply forbidden by §2.2.4.
+Select the same error but skip Close dispatch and the write wait until
+Open is fully written. Keep immediate handshake teardown before that point
+and the bounded attempt afterwards. See
+`parsed_rejections_answer_only_after_open_is_written` for both sides.
+When upstream makes rejection writes reliable, recheck that it stays
+silent until Open is fully written. Retire this guard only then.
+
 Base: `966311590693c4b44bb0db0b9d7b105c650f3020`, without W5d observers.
 A rejected peer frame could lose its requested local Close or have its original
 `ProtocolViolation` replaced by the I/O owner's `ConnectionAborted`. The receive

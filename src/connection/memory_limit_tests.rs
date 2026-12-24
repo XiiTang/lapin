@@ -1197,3 +1197,53 @@ async fn a_serialized_write_is_answered_with_the_selected_end() {
     drop(connection);
     ends(peer).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parsed_rejections_answer_only_after_open_is_written() {
+    // The encoder refuses channel zero. A Basic header has a 14-byte
+    // payload with no property flags and a zero body size.
+    let mut header = vec![2, 0, 0, 0, 0, 0, 14, 0, 60];
+    header.extend([0; 12]);
+    header.push(0xce);
+    for (frame, code) in [(vec![8, 0, 1, 0, 0, 0, 0, 0xce], 501), (header, 504)] {
+        for opened in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = async {
+                let mut stream = if opened {
+                    tuned(listener, 4096, 0, 4096).await
+                } else {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    start(&mut stream).await;
+                    assert!(matches!(
+                        read(&mut stream).await,
+                        AMQPFrame::Method(
+                            0,
+                            AMQPClass::Connection(connection::AMQPMethod::StartOk(_))
+                        )
+                    ));
+                    stream
+                };
+                stream.write_all(&frame).await.unwrap();
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).await.unwrap();
+                if opened {
+                    let (tail, reply) = parse_frame(rest.as_slice()).unwrap();
+                    assert!(tail.is_empty());
+                    assert!(matches!(reply,
+                        AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(close)))
+                        if close.reply_code == code));
+                } else {
+                    assert!(rest.is_empty(), "{rest:?}");
+                }
+            };
+            let (result, ()) =
+                ends(async { tokio::join!(connect(address, "?frame_max=4096"), peer) }).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error.kind(), ErrorKind::ProtocolViolation(e) if e.get_id() == code),
+                "{error:?}"
+            );
+        }
+    }
+}

@@ -52,6 +52,16 @@ impl ConnectionStatus {
         true
     }
 
+    /// Only a complete Connection.Open write permits a rejection reply
+    /// on this transport (AMQP 0-9-1 §2.2.4).
+    pub(crate) fn open_written(&self) -> bool {
+        self.read().open_written
+    }
+
+    pub(crate) fn set_open_written(&self, written: bool) {
+        self.write().open_written = written;
+    }
+
     pub(crate) fn rejection(&self) -> Option<Error> {
         self.read().rejection.clone()
     }
@@ -288,6 +298,7 @@ struct StateInner {
     blocked: bool,
     poison: Option<Error>,
     rejection: Option<Error>,
+    open_written: bool,
     remote_close: Option<Arc<ReceivedClose>>,
     error: Option<Error>,
 }

@@ -59,10 +59,6 @@ pub(crate) struct IoLoop<
     half_closed: bool,
     first_connection: bool,
     rejected_frame: Option<Error>,
-    /// Connection.Open is wholly written on this transport: from here on the
-    /// client is open (AMQP 0-9-1 §2.3.7), and an oversized known frame is
-    /// answered with Close(501) instead of silence (§2.2.4, §4.2.3).
-    open_written: bool,
     /// An oversized frame prefix was refused with an admitted rejection.
     /// The prefix stays unconsumed, so nothing more is read or parsed while
     /// its Close is written.
@@ -127,7 +123,6 @@ impl<
             half_closed: false,
             first_connection: true,
             rejected_frame: None,
-            open_written: false,
             refusing: false,
             force_stop,
             held_frame: None,
@@ -140,7 +135,7 @@ impl<
     fn reset(&mut self) {
         self.status = Status::Initial;
         self.rejected_frame = None;
-        self.open_written = false;
+        self.connection_status.set_open_written(false);
         self.refusing = false;
         self.held_frame = None;
         self.update_pause();
@@ -595,6 +590,7 @@ impl<
         // here from both parse entries, and only the first hands it off.
         let refused = self.refusing && matches!(error.kind(), ErrorKind::FrameTooLarge { .. });
         if (matches!(error.kind(), ErrorKind::ProtocolViolation(_)) || refused)
+            && self.connection_status.open_written()
             && self.rejected_frame.is_none()
             && !self.connection_status.errored()
         {
@@ -747,7 +743,7 @@ impl<
                             written = 0;
                         } else {
                             if sending.opens_connection() {
-                                self.open_written = true;
+                                self.connection_status.set_open_written(true);
                             }
                             sending.resolve();
                             written -= to_write;
@@ -921,7 +917,7 @@ impl<
     /// - for a frame type the protocol does not define;
     /// - for a frame already wholly buffered whose end octet is wrong.
     fn refuses_with_close(&self, size: u64) -> bool {
-        if !self.open_written {
+        if !self.connection_status.open_written() {
             return false;
         }
         let context = self.receive_buffer.parsing_context();

@@ -27,6 +27,7 @@ impl Fixture {
         let config = Configuration::new(&AMQPUri::default(), ConnectionProperties::default());
         config.negotiated_config.set_channel_max(8);
         let status = ConnectionStatus::default();
+        status.set_open_written(true);
         status.set_state(ConnectionState::Connected);
         let frames = Frames::default();
         let socket = SocketState::default();

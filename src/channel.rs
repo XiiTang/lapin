@@ -813,6 +813,9 @@ impl Channel {
             // A selected end, a rejection included, answers in its place.
             return Err(self.connection_status.error().unwrap_or(error));
         }
+        if !self.connection_status.open_written() {
+            return Err(error);
+        }
         let handshake = self.connection_status.defer_handshake_close(error.clone());
         self.internal_rpc.reject_frame(
             close_channel,
