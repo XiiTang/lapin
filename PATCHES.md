@@ -2336,3 +2336,12 @@ still require another after Qos. This test-only correction covers the
 AMQP 0-9-1 driver under broker backpressure. No production change.
 Remove with the pending-heartbeat patch. Not reported upstream by
 the owner's decision.
+
+## Account for the racing Connected event in receive-pause tests (Boundless #2333)
+
+OpenOk resolves the connection before dispatching Connected. A listener
+installed on another worker may receive that event. All three held-event
+tests allow it once at the head and still check each of the 70 Unblocked
+frames and the channel reply. The AMQP 0-9-1 receive backpressure tests
+are fork additions. No production change. Reassess with event dispatch
+changes. Not reported upstream by the owner's decision.

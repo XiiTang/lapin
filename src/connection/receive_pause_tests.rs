@@ -262,6 +262,22 @@ async fn a_held_delivery_header_resumes_once_a_delivery_is_dropped() {
     ends(peer).await.unwrap();
 }
 
+// OpenOk resolves connect before dispatching Connected. Only the first
+// read can race that event into an otherwise empty listener.
+async fn expect_unblocked(
+    events: &mut (impl futures_lite::Stream<Item = crate::Event> + Unpin),
+    first: bool,
+) {
+    let mut event = events.next().await.unwrap();
+    if first && matches!(event, crate::Event::Connected) {
+        event = events.next().await.unwrap();
+    }
+    assert!(
+        matches!(event, crate::Event::ConnectionUnblocked),
+        "expected Unblocked, got {event:?}"
+    );
+}
+
 /// A connection event that finds the event queue full is held, not an
 /// overflow: reading the first queued event moves it in and wakes reading,
 /// and every event arrives in order before the reply read behind them.
@@ -300,11 +316,8 @@ async fn a_held_event_resumes_reading_once_an_event_is_read() {
             sent.await.unwrap();
             // The 65th event waits in the held slot: no overflow is queued.
             until(|| connection.events.held()).await;
-            for _ in 0..70 {
-                assert!(matches!(
-                    events.next().await.unwrap(),
-                    crate::Event::ConnectionUnblocked
-                ));
+            for index in 0..70 {
+                expect_unblocked(&mut events, index == 0).await;
             }
         })
     })
@@ -436,16 +449,10 @@ async fn a_read_whose_wake_the_loop_consumed_resumes_parsing_behind_a_held_event
     let (opened, ()) = ends(async {
         tokio::join!(connection.create_channel(), async {
             until(|| gate.entered() && connection.events.held()).await;
-            assert!(matches!(
-                events.next().await.unwrap(),
-                crate::Event::ConnectionUnblocked
-            ));
+            expect_unblocked(&mut events, true).await;
             gate.release();
             for _ in 1..70 {
-                assert!(matches!(
-                    events.next().await.unwrap(),
-                    crate::Event::ConnectionUnblocked
-                ));
+                expect_unblocked(&mut events, false).await;
             }
         })
     })
@@ -494,20 +501,14 @@ async fn a_read_before_the_pause_is_recorded_still_resumes_parsing() {
         tokio::join!(connection.create_channel(), async {
             until(|| gate.entered()).await;
             assert!(connection.events.held());
-            assert!(matches!(
-                events.next().await.unwrap(),
-                crate::Event::ConnectionUnblocked
-            ));
+            expect_unblocked(&mut events, true).await;
             assert!(
                 !connection.events.held(),
                 "the read moved the held event in"
             );
             gate.release();
             for _ in 1..70 {
-                assert!(matches!(
-                    events.next().await.unwrap(),
-                    crate::Event::ConnectionUnblocked
-                ));
+                expect_unblocked(&mut events, false).await;
             }
         })
     })
