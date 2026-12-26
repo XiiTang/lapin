@@ -939,7 +939,7 @@ async fn missing_heartbeat_with_buffered_frames_recovers() {
         .expect("the stalled publish did not settle")
         .unwrap();
     assert!(
-        matches!(error.kind(), ErrorKind::MissingHeartbeatError),
+        matches!(error.kind(), ErrorKind::MissingHeartbeatError(_)),
         "unexpected publish error: {error}"
     );
     recover_and_close(connection, channel, error, server).await;
