@@ -12,6 +12,10 @@ use tracing::{trace, warn};
 pub(crate) struct ReturnedMessages(Arc<Mutex<Inner>>);
 
 impl ReturnedMessages {
+    pub(crate) fn discard_non_confirm_returns(&self) {
+        self.lock_inner().discard_non_confirm = true;
+    }
+
     pub(crate) fn start_new_delivery(&self, message: BasicReturnMessage) {
         self.lock_inner().current_message = Some(message);
     }
@@ -77,6 +81,7 @@ impl fmt::Debug for ReturnedMessages {
 
 #[derive(Default)]
 struct Inner {
+    discard_non_confirm: bool,
     current_message: Option<BasicReturnMessage>,
     non_confirm_messages: Vec<BasicReturnMessage>,
     waiting_message: Option<BasicReturnMessage>,
@@ -120,7 +125,7 @@ impl Inner {
             warn!("Server returned us a message");
             if confirm_mode {
                 self.waiting_message = Some(message);
-            } else {
+            } else if !self.discard_non_confirm {
                 self.non_confirm_messages.push(message);
             }
         }
@@ -173,4 +178,52 @@ impl Inner {
         }
         messages
     }
+}
+
+#[test]
+fn returns_without_a_reader_release_the_shared_budget_at_completion() {
+    use crate::limits::{Budget, ReceiveLimits};
+    let budget = Budget::new(ReceiveLimits {
+        message_bytes: 1,
+        retained_bytes: 1,
+        retained_messages: 64,
+    });
+    let tx = ReturnedMessages::default();
+    tx.discard_non_confirm_returns();
+    let normal = ReturnedMessages::default();
+    for (owner, count) in [(&tx, 65), (&normal, 1)] {
+        for _ in 0..count {
+            owner.start_new_delivery(BasicReturnMessage::new(
+                "".into(),
+                "missing".into(),
+                312,
+                "no route".into(),
+                Default::default(),
+            ));
+            owner.handle_content_header_frame(
+                0,
+                Default::default(),
+                Some(budget.reserve(0).unwrap()),
+                false,
+            );
+        }
+        owner.start_new_delivery(BasicReturnMessage::new(
+            "".into(),
+            "missing".into(),
+            312,
+            "no route".into(),
+            Default::default(),
+        ));
+        owner.handle_content_header_frame(
+            1,
+            Default::default(),
+            Some(budget.reserve(1).unwrap()),
+            false,
+        );
+        assert!(!budget.has_room(1));
+        owner.handle_body_frame(0, vec![1], false);
+    }
+    assert!(tx.drain().is_empty());
+    assert_eq!(normal.drain().len(), 2);
+    assert!(budget.has_room(1));
 }

@@ -459,6 +459,12 @@ impl Channel {
         self.wait_for_confirms_completion().await
     }
 
+    /// Stop collecting future non-confirm returns on a dedicated channel
+    /// that has no return reader. Confirmed publications are unaffected.
+    pub fn discard_non_confirm_returns(&self) {
+        self.returned_messages.discard_non_confirm_returns();
+    }
+
     /// Admit the legacy confirm drain and expose its native completion receiver.
     pub fn wait_for_confirms_completion(&self) -> crate::Completion<Vec<BasicReturnMessage>> {
         if let Some(last_pending) = self.acknowledgements.wait_for_pending() {

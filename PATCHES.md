@@ -2292,3 +2292,13 @@ Use the same prefix decision for growth, readiness and refusal. Keep the
 typed FrameTooLarge sizes and Close(501) instead of upstream's generic
 protocol error. content_header_frame_max checks growth, the guard and
 the unchanged body ceiling. Other frame and outbound limits are unchanged.
+
+## Unreadable returns (Boundless #2896)
+
+The fork's receive reservations stay with completed non-confirm returns
+until a reader drains them. Boundless dedicates each Tx channel permanently
+to transactions with no such reader. Allow it to discard future non-confirm
+returns at completion. Upstream collection remains the default. Size checks,
+assembly, individual confirms, close and error handling stay unchanged.
+returns_without_a_reader_release_the_shared_budget_at_completion checks 65
+empty returns, a body and a normal channel sharing the budget.
