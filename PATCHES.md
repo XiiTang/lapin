@@ -2302,3 +2302,13 @@ returns at completion. Upstream collection remains the default. Size checks,
 assembly, individual confirms, close and error handling stay unchanged.
 returns_without_a_reader_release_the_shared_budget_at_completion checks 65
 empty returns, a body and a normal channel sharing the budget.
+
+## Relayed message bytes (Boundless #3457)
+
+Follow the codec revision preserving publisher short strings. Registry and
+consumer maps now look up ShortString keys directly because the diagnostic
+text view of a binary field cannot serve as key identity. Keep the public
+has_consumer string lookup and refuse oversized names before conversion.
+Exercise registration, cancellation, topology removal and content header
+lookups in the unit and content_header_frame_max suites. Boundless checks
+the original bytes on delivery, Get and return replay with a controlled peer.

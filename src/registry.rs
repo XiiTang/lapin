@@ -56,7 +56,7 @@ impl Registry {
         }
     }
 
-    pub(crate) fn deregister_exchange(&self, name: &str) {
+    pub(crate) fn deregister_exchange(&self, name: &ShortString) {
         self.lock_inner().exchanges.remove(name);
     }
 
@@ -79,7 +79,7 @@ impl Registry {
 
     pub(crate) fn deregister_exchange_binding(
         &self,
-        destination: &str,
+        destination: &ShortString,
         source: &str,
         routing_key: &str,
         arguments: &FieldTable,
@@ -109,7 +109,7 @@ impl Registry {
         }
     }
 
-    pub(crate) fn deregister_queue(&self, name: &str) {
+    pub(crate) fn deregister_queue(&self, name: &ShortString) {
         self.lock_inner().queues.remove(name);
     }
 
@@ -132,7 +132,7 @@ impl Registry {
 
     pub(crate) fn deregister_queue_binding(
         &self,
-        destination: &str,
+        destination: &ShortString,
         source: &str,
         routing_key: &str,
         arguments: &FieldTable,
@@ -198,19 +198,19 @@ mod tests {
             );
             assert_empty(registry);
             registry.deregister_exchange_binding(
-                "external-exchange",
+                &"external-exchange".into(),
                 "external-source",
                 "key",
                 &FieldTable::default(),
             );
             registry.deregister_queue_binding(
-                "external-queue",
+                &"external-queue".into(),
                 "external-source",
                 "key",
                 &FieldTable::default(),
             );
-            registry.deregister_exchange("declared");
-            registry.deregister_queue("queue");
+            registry.deregister_exchange(&"declared".into());
+            registry.deregister_queue(&"queue".into());
 
             assert_empty(registry);
         }

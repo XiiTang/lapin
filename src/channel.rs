@@ -1576,7 +1576,7 @@ impl Channel {
         arguments: FieldTable,
     ) -> Result<()> {
         self.local_registry.deregister_exchange_binding(
-            destination.as_str(),
+            &destination,
             source.as_str(),
             routing_key.as_str(),
             &arguments,
@@ -1599,7 +1599,7 @@ impl Channel {
     }
 
     fn on_exchange_delete_ok_received(&self, exchange: ShortString) -> Result<()> {
-        self.local_registry.deregister_exchange(exchange.as_str());
+        self.local_registry.deregister_exchange(&exchange);
         Ok(())
     }
 
@@ -1609,7 +1609,7 @@ impl Channel {
         resolver: PromiseResolver<MessageCount>,
         queue: ShortString,
     ) -> Result<()> {
-        self.local_registry.deregister_queue(queue.as_str());
+        self.local_registry.deregister_queue(&queue);
         resolver.resolve(method.message_count);
         Ok(())
     }
@@ -1660,7 +1660,7 @@ impl Channel {
         arguments: FieldTable,
     ) -> Result<()> {
         self.local_registry.deregister_queue_binding(
-            queue.as_str(),
+            &queue,
             exchange.as_str(),
             routing_key.as_str(),
             &arguments,
@@ -1782,7 +1782,7 @@ impl Channel {
     }
 
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        self.consumers.deregister(method.consumer_tag.as_str());
+        self.consumers.deregister(&method.consumer_tag);
         if !method.nowait {
             let channel = self.clone();
             self.internal_rpc.spawn_peer_reply(async move {

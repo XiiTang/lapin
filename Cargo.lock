@@ -16,11 +16,11 @@ dependencies = [
 [[package]]
 name = "amq-protocol"
 version = "10.9.0"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89#5a929abfb20d400e50460c42d5518cd32a4ebd89"
 dependencies = [
- "amq-protocol-codegen 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3)",
+ "amq-protocol-codegen 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89)",
  "amq-protocol-tcp",
- "amq-protocol-types 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3)",
+ "amq-protocol-types 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89)",
  "amq-protocol-uri",
  "cookie-factory",
  "nom 8.0.0",
@@ -42,9 +42,9 @@ dependencies = [
 [[package]]
 name = "amq-protocol-codegen"
 version = "10.9.0"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89#5a929abfb20d400e50460c42d5518cd32a4ebd89"
 dependencies = [
- "amq-protocol-types 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3)",
+ "amq-protocol-types 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89)",
  "handlebars",
  "serde",
  "serde_json",
@@ -53,7 +53,7 @@ dependencies = [
 [[package]]
 name = "amq-protocol-tcp"
 version = "10.9.0"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89#5a929abfb20d400e50460c42d5518cd32a4ebd89"
 dependencies = [
  "amq-protocol-uri",
  "async-rs",
@@ -77,7 +77,7 @@ dependencies = [
 [[package]]
 name = "amq-protocol-types"
 version = "10.9.0"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89#5a929abfb20d400e50460c42d5518cd32a4ebd89"
 dependencies = [
  "cookie-factory",
  "nom 8.0.0",
@@ -89,9 +89,9 @@ dependencies = [
 [[package]]
 name = "amq-protocol-uri"
 version = "10.9.0"
-source = "git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3#5222cae3d30d007aeca23f70418fc77055055cc3"
+source = "git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89#5a929abfb20d400e50460c42d5518cd32a4ebd89"
 dependencies = [
- "amq-protocol-types 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5222cae3d30d007aeca23f70418fc77055055cc3)",
+ "amq-protocol-types 10.9.0 (git+https://github.com/XiiTang/amq-protocol?rev=5a929abfb20d400e50460c42d5518cd32a4ebd89)",
  "percent-encoding",
  "url",
 ]

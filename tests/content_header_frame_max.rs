@@ -93,7 +93,7 @@ async fn accepted(frame_max: u32, header_payload: usize) {
     assert_eq!(delivery.data, BODY);
     let headers = delivery.properties.headers().as_ref().expect("no headers");
     assert_eq!(
-        headers.inner().get("padding"),
+        headers.inner().get(&"padding".into()),
         Some(&AMQPValue::LongString(padding(header_payload))),
     );
     connection.close(200, "done".into()).await.expect("close");

@@ -6,10 +6,8 @@ use crate::{
     types::ShortString,
 };
 use std::{
-    borrow::Borrow,
     collections::HashMap,
     fmt,
-    hash::Hash,
     sync::{RwLockReadGuard, RwLockWriteGuard},
 };
 
@@ -65,10 +63,7 @@ impl Consumers {
         Some(consumer)
     }
 
-    pub(crate) fn deregister<S: Hash + Eq + ?Sized>(&self, consumer_tag: &S)
-    where
-        ShortString: Borrow<S>,
-    {
+    pub(crate) fn deregister(&self, consumer_tag: &ShortString) {
         let mut entries = self.write();
         if let Some(registered) = entries.get_mut(consumer_tag) {
             registered.retire(Ok(()));
@@ -78,7 +73,8 @@ impl Consumers {
     }
 
     pub(crate) fn contains(&self, tag: &str) -> bool {
-        self.read().contains_key(tag)
+        tag.len() <= crate::types::MAX_SHORT_STRING_LENGTH
+            && self.read().contains_key(&ShortString::from(tag))
     }
 
     pub(crate) fn get(&self, tag: &ShortString) -> Option<Consumer> {
