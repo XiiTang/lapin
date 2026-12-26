@@ -942,7 +942,8 @@ async fn one_heartbeat_waits_while_writes_are_blocked() {
                 frame => panic!("unexpected {frame:?}"),
             }
         }
-        assert_eq!(heartbeats, 1);
+        // A later interval may expire before the client submits Qos.
+        assert!(heartbeats >= 1);
         send(
             &mut stream,
             1,
@@ -969,6 +970,7 @@ async fn one_heartbeat_waits_while_writes_are_blocked() {
     let channel = ends(connection.create_channel()).await.unwrap();
     until(|| connection.status().blocked()).await;
     until(|| connection.internal_rpc.heartbeats_skipped() >= 3).await;
+    assert_eq!(connection.internal_rpc.blocked_heartbeats(), 1);
     unblock.send(()).unwrap();
     until(|| !connection.status().blocked()).await;
     ends(channel.basic_qos(1, Default::default()))

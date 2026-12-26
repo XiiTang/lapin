@@ -2326,3 +2326,13 @@ Regression in multiple_ack_or_nack_beyond_the_last_published_tag_is_refused
 covers both decisions, empty and nonempty queues, valid bounds and all-pending.
 Not reported upstream by the owner's decision. Recheck with each Lapin
 update and retire the check once upstream enforces the bound.
+
+## Test the pending heartbeat during the blocked interval (Boundless #1861)
+
+The fork's one-pending-heartbeat regression counted all wire heartbeats
+up to Basic.Qos, including valid later intervals. Count admissions while
+blocked after three skips, require the queued heartbeat on the wire and
+still require another after Qos. This test-only correction covers the
+AMQP 0-9-1 driver under broker backpressure. No production change.
+Remove with the pending-heartbeat patch. Not reported upstream by
+the owner's decision.

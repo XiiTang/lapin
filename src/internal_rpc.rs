@@ -52,6 +52,8 @@ pub(crate) struct InternalRPCHandle {
     peer_replies: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     heartbeat_skips: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    blocked_heartbeats: Arc<std::sync::atomic::AtomicUsize>,
     connection_status: crate::ConnectionStatus,
     #[cfg(test)]
     close_command_gap: Arc<std::sync::Mutex<Option<tests::CloseCommandGap>>>,
@@ -346,6 +348,12 @@ impl InternalRPCHandle {
     }
 
     #[cfg(test)]
+    pub(crate) fn blocked_heartbeats(&self) -> usize {
+        self.blocked_heartbeats
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     pub(crate) fn heartbeats_skipped(&self) -> usize {
         self.heartbeat_skips
             .load(std::sync::atomic::Ordering::Acquire)
@@ -549,6 +557,8 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
             peer_replies: Default::default(),
             #[cfg(test)]
             heartbeat_skips: Default::default(),
+            #[cfg(test)]
+            blocked_heartbeats: Default::default(),
             #[cfg(test)]
             close_command_gap: Default::default(),
             #[cfg(test)]
@@ -887,6 +897,12 @@ impl<RK: RuntimeKit + Clone + Send + 'static> InternalRPC<RK> {
                         continue;
                     }
                     debug!("send heartbeat");
+                    #[cfg(test)]
+                    if self.handle.connection_status.blocked() {
+                        self.handle
+                            .blocked_heartbeats
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
                     let pending = HeartbeatPending(self.heartbeat_pending.clone());
                     let (promise, resolver) = Promise::new("Heartbeat");
                     channels.channel0().send_frame(
