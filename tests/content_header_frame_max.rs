@@ -114,15 +114,15 @@ async fn refused(content: Content) -> String {
         Some(Err(error)) => error,
         next => panic!("expected a consumer error: {next:?}"),
     };
-    let ErrorKind::ProtocolError(error) = error.kind() else {
+    let ErrorKind::FrameTooLarge { maximum, observed } = error.kind() else {
         panic!("expected a protocol error: {error:?}");
     };
-    assert_eq!(error.get_id(), FRAME_ERROR, "unexpected error: {error:?}");
+    assert_eq!(*observed, *maximum + 1);
     // The client may drop the socket before its Connection.Close goes out.
     if let Some(close) = join(broker).await {
         assert_eq!(close.reply_code, FRAME_ERROR, "unexpected close: {close:?}");
     }
-    error.get_message().to_string()
+    format!("frame too large: {observed} bytes")
 }
 
 async fn connect(uri: &str) -> Connection {

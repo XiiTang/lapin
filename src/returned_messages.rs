@@ -3,7 +3,6 @@ use crate::{
     types::PayloadSize,
 };
 use std::{
-    collections::VecDeque,
     fmt,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -21,10 +20,11 @@ impl ReturnedMessages {
         &self,
         size: PayloadSize,
         properties: BasicProperties,
+        reservation: Option<crate::limits::Reservation>,
         confirm_mode: bool,
     ) {
         self.lock_inner()
-            .handle_content_header_frame(size, properties, confirm_mode);
+            .handle_content_header_frame(size, properties, reservation, confirm_mode);
     }
 
     pub(crate) fn handle_body_frame(
@@ -45,8 +45,12 @@ impl ReturnedMessages {
         self.lock_inner().register_dropped_confirm(promise);
     }
 
-    pub(crate) fn get_waiting_message(&self) -> Option<BasicReturnMessage> {
-        self.lock_inner().waiting_messages.pop_front()
+    pub(crate) fn has_return(&self) -> bool {
+        self.lock_inner().waiting_message.is_some()
+    }
+
+    pub(crate) fn take_return(&self) -> Option<BasicReturnMessage> {
+        self.lock_inner().waiting_message.take()
     }
 
     pub(crate) fn clear_dropped_confirms(&self) {
@@ -63,7 +67,7 @@ impl fmt::Debug for ReturnedMessages {
         let mut debug = f.debug_struct("ReturnedMessages");
         if let Ok(inner) = self.0.try_lock() {
             debug
-                .field("waiting_messages", &inner.waiting_messages)
+                .field("waiting_message", &inner.waiting_message)
                 .field("messages", &inner.messages)
                 .field("non_confirm_messages", &inner.non_confirm_messages);
         }
@@ -75,7 +79,7 @@ impl fmt::Debug for ReturnedMessages {
 struct Inner {
     current_message: Option<BasicReturnMessage>,
     non_confirm_messages: Vec<BasicReturnMessage>,
-    waiting_messages: VecDeque<BasicReturnMessage>,
+    waiting_message: Option<BasicReturnMessage>,
     messages: Vec<BasicReturnMessage>,
     dropped_confirms: Vec<Promise<Confirmation>>,
 }
@@ -85,10 +89,12 @@ impl Inner {
         &mut self,
         size: PayloadSize,
         properties: BasicProperties,
+        reservation: Option<crate::limits::Reservation>,
         confirm_mode: bool,
     ) {
         if let Some(message) = self.current_message.as_mut() {
             message.properties = properties;
+            message.reservation = reservation;
         }
         if size == 0 {
             self.new_delivery_complete(confirm_mode);
@@ -113,7 +119,7 @@ impl Inner {
         if let Some(message) = self.current_message.take() {
             warn!("Server returned us a message");
             if confirm_mode {
-                self.waiting_messages.push_back(message);
+                self.waiting_message = Some(message);
             } else {
                 self.non_confirm_messages.push(message);
             }

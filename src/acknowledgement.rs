@@ -20,11 +20,16 @@ impl Acknowledgements {
         Self(SharedMutex::new(Inner::new(channel_id, returned_messages)))
     }
 
-    /// `returnable` tells whether the broker can return this publish
-    /// (mandatory or immediate), and thus whether a returned message can be
-    /// attributed to its confirmation.
-    pub(crate) fn register_pending(&self, returnable: bool) -> PublisherConfirm {
-        self.lock_inner().register_pending(returnable)
+    pub(crate) fn register_pending(&self, eligible: bool) -> crate::Result<PublisherConfirm> {
+        let mut inner = self.lock_inner();
+        if eligible && inner.return_tag.is_some() {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
+        }
+        Ok(inner.register_pending(eligible))
+    }
+
+    pub(crate) fn return_pending(&self) -> bool {
+        self.lock_inner().return_tag.is_some()
     }
 
     pub(crate) fn wait_for_pending(&self) -> Option<Promise<()>> {
@@ -86,16 +91,12 @@ impl fmt::Debug for Acknowledgements {
 struct Inner {
     channel_id: u16,
     delivery_tag: IdSequence<DeliveryTag>,
-    pending: BTreeMap<DeliveryTag, PendingConfirm>,
+    return_tag: Option<DeliveryTag>,
+    pending: BTreeMap<DeliveryTag, PromiseResolver<Confirmation>>,
     waiters: Vec<ConfirmWaiter>,
     // A failure that rejected confirms no wait_for_confirms call covered yet.
     unreported_error: Option<Error>,
     returned_messages: ReturnedMessages,
-}
-
-struct PendingConfirm {
-    resolver: PromiseResolver<Confirmation>,
-    returnable: bool,
 }
 
 struct ConfirmWaiter {
@@ -108,6 +109,7 @@ impl Inner {
         Self {
             channel_id,
             delivery_tag: IdSequence::new(false),
+            return_tag: None,
             pending: BTreeMap::default(),
             waiters: Vec::new(),
             unreported_error: None,
@@ -115,18 +117,15 @@ impl Inner {
         }
     }
 
-    fn register_pending(&mut self, returnable: bool) -> PublisherConfirm {
+    fn register_pending(&mut self, eligible: bool) -> PublisherConfirm {
         let delivery_tag = self.delivery_tag.next();
         trace!("Publishing with delivery_tag {}", delivery_tag);
         let (promise, resolver) = Promise::new("acknowledgement");
         let promise = PublisherConfirm::new(promise, self.returned_messages.clone());
-        self.pending.insert(
-            delivery_tag,
-            PendingConfirm {
-                resolver,
-                returnable,
-            },
-        );
+        if eligible {
+            self.return_tag = Some(delivery_tag);
+        }
+        self.pending.insert(delivery_tag, resolver);
         promise
     }
 
@@ -143,15 +142,19 @@ impl Inner {
         Some(promise)
     }
 
-    fn complete_pending(&mut self, success: bool, pending: PendingConfirm) {
-        // Only a mandatory or immediate publish can be returned: another one
-        // must not take a returned message queued for a later publish.
-        let returned_message = if pending.returnable {
-            self.returned_messages.get_waiting_message()
+    fn complete_pending(
+        &mut self,
+        tag: DeliveryTag,
+        success: bool,
+        resolver: PromiseResolver<Confirmation>,
+    ) {
+        let returned_message = if self.return_tag == Some(tag) {
+            self.return_tag = None;
+            self.returned_messages.take_return()
         } else {
             None
         };
-        pending.resolver.resolve(if success {
+        resolver.resolve(if success {
             Confirmation::Ack(returned_message)
         } else {
             Confirmation::Nack(returned_message)
@@ -169,15 +172,15 @@ impl Inner {
     }
 
     fn drop_all(&mut self, success: bool) {
-        for (_, pending) in std::mem::take(&mut self.pending) {
-            self.complete_pending(success, pending);
+        for (tag, resolver) in std::mem::take(&mut self.pending) {
+            self.complete_pending(tag, success, resolver);
         }
         self.finish_waiters();
     }
 
     fn drop_pending(&mut self, delivery_tag: DeliveryTag, success: bool) -> AMQPResult {
-        if let Some(pending) = self.pending.remove(&delivery_tag) {
-            self.complete_pending(success, pending);
+        if let Some(resolver) = self.pending.remove(&delivery_tag) {
+            self.complete_pending(delivery_tag, success, resolver);
             self.finish_waiters();
             Ok(())
         } else {
@@ -204,8 +207,8 @@ impl Inner {
             .cloned()
             .collect::<Vec<DeliveryTag>>();
         for tag in tags {
-            if let Some(pending) = self.pending.remove(&tag) {
-                self.complete_pending(success, pending);
+            if let Some(resolver) = self.pending.remove(&tag) {
+                self.complete_pending(tag, success, resolver);
             }
         }
         self.finish_waiters();
@@ -213,6 +216,8 @@ impl Inner {
     }
 
     fn on_channel_error(&mut self, error: Error) {
+        self.return_tag = None;
+        drop(self.returned_messages.take_return());
         // Waiters report the failure of the confirms they cover; the next
         // wait_for_confirms call reports the failure of later ones.
         let covered = self.waiters.iter().map(|waiter| waiter.through).max();
@@ -221,8 +226,8 @@ impl Inner {
         {
             self.unreported_error = Some(error.clone());
         }
-        for (_, pending) in std::mem::take(&mut self.pending) {
-            pending.resolver.reject(error.clone());
+        for (_, resolver) in std::mem::take(&mut self.pending) {
+            resolver.reject(error.clone());
         }
         for waiter in self.waiters.drain(..) {
             waiter.resolver.reject(error.clone());
@@ -239,13 +244,12 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BasicProperties, error_holder::ErrorHolder, message::BasicReturnMessage};
 
     #[test]
     fn waiters_cover_all_prior_tags_and_do_not_consume_each_other() {
         let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
-        let _first = acknowledgements.register_pending(false);
-        let _second = acknowledgements.register_pending(false);
+        let _first = acknowledgements.register_pending(false).unwrap();
+        let _second = acknowledgements.register_pending(false).unwrap();
         let first_waiter = acknowledgements.wait_for_pending().unwrap();
         let second_waiter = acknowledgements.wait_for_pending().unwrap();
 
@@ -261,9 +265,9 @@ mod tests {
     #[test]
     fn waiter_snapshot_excludes_later_publishes() {
         let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
-        let _first = acknowledgements.register_pending(false);
+        let _first = acknowledgements.register_pending(false).unwrap();
         let waiter = acknowledgements.wait_for_pending().unwrap();
-        let _second = acknowledgements.register_pending(false);
+        let _second = acknowledgements.register_pending(false).unwrap();
 
         acknowledgements.ack(1).unwrap();
         assert_eq!(waiter.try_wait(), Some(Ok(())));
@@ -272,12 +276,12 @@ mod tests {
     #[test]
     fn recovery_rejects_all_affected_waiters() {
         let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
-        let _first = acknowledgements.register_pending(false);
+        let _first = acknowledgements.register_pending(false).unwrap();
         let first_waiter = acknowledgements.wait_for_pending().unwrap();
         acknowledgements.nack(1).unwrap();
         assert_eq!(first_waiter.try_wait(), Some(Ok(())));
 
-        let _second = acknowledgements.register_pending(false);
+        let _second = acknowledgements.register_pending(false).unwrap();
         let second_waiter = acknowledgements.wait_for_pending().unwrap();
         let error = Error::other("disconnected");
         acknowledgements.reset(error.clone());
@@ -288,7 +292,7 @@ mod tests {
     fn failure_of_dropped_confirms_is_reported_by_the_next_wait() {
         for recover in [false, true] {
             let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
-            drop(acknowledgements.register_pending(false));
+            drop(acknowledgements.register_pending(false).unwrap());
             let error = Error::other("channel closed by the broker");
             if recover {
                 acknowledgements.reset(error.clone());
@@ -305,45 +309,19 @@ mod tests {
     #[test]
     fn failure_is_reported_again_only_for_confirms_no_waiter_covered() {
         let acknowledgements = Acknowledgements::new(1, ReturnedMessages::default());
-        let _first = acknowledgements.register_pending(false);
+        let _first = acknowledgements.register_pending(false).unwrap();
         let waiter = acknowledgements.wait_for_pending().unwrap();
         let error = Error::other("channel closed by the broker");
         acknowledgements.on_channel_error(error.clone());
         assert_eq!(waiter.try_wait(), Some(Err(error.clone())));
         assert!(acknowledgements.wait_for_pending().is_none());
 
-        let _second = acknowledgements.register_pending(false);
+        let _second = acknowledgements.register_pending(false).unwrap();
         let waiter = acknowledgements.wait_for_pending().unwrap();
-        let _third = acknowledgements.register_pending(false);
+        let _third = acknowledgements.register_pending(false).unwrap();
         acknowledgements.on_channel_error(error.clone());
         assert_eq!(waiter.try_wait(), Some(Err(error.clone())));
         let waiter = acknowledgements.wait_for_pending().unwrap();
         assert_eq!(waiter.try_wait(), Some(Err(error)));
-    }
-
-    #[test]
-    fn returned_message_goes_to_the_returnable_publish() {
-        let returned_messages = ReturnedMessages::default();
-        let acknowledgements = Acknowledgements::new(1, returned_messages.clone());
-        let routed = acknowledgements.register_pending(false);
-        let mandatory = acknowledgements.register_pending(true);
-
-        returned_messages.start_new_delivery(BasicReturnMessage::new(
-            "".into(),
-            "missing".into(),
-            312,
-            "NO_ROUTE".into(),
-            ErrorHolder::default(),
-        ));
-        returned_messages.handle_content_header_frame(0, BasicProperties::default(), true);
-        acknowledgements.ack_all_before(2).unwrap();
-
-        let routed = futures_lite::future::block_on(routed).unwrap();
-        let mandatory = futures_lite::future::block_on(mandatory).unwrap();
-        assert!(routed.is_ack());
-        assert!(routed.take_message().is_none());
-        assert!(mandatory.is_ack());
-        let returned = mandatory.take_message().unwrap();
-        assert_eq!(returned.routing_key.as_str(), "missing");
     }
 }

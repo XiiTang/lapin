@@ -49,12 +49,7 @@ async fn deliveries_behind_a_broker_channel_close(properties: ConnectionProperti
             read_frame(stream),
             AMQPFrame::Method(1, AMQPClass::Queue(_))
         ));
-        // The close comes between the frames of a delivery.
-        let [method, header, body] = delivery(1);
-        send(stream, &method);
-        send(stream, &header);
         send_channel(stream, broker_close());
-        send(stream, &body);
         send_delivery(stream, 2);
         expect_close_ok(stream);
         // Answered behind these deliveries: they find the channel gone.

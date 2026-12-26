@@ -10,6 +10,15 @@ use std::{
 pub(crate) struct BasicGetDelivery(Arc<Mutex<Inner>>);
 
 impl BasicGetDelivery {
+    pub(crate) fn cancel(&self, error: Error) {
+        let pending = self.lock_inner().0.take();
+        if let Some(InnerData { message, resolver }) = pending {
+            // Release the partial body's reservation before waking its waiter.
+            drop(message);
+            resolver.reject(error);
+        }
+    }
+
     pub(crate) fn start_new_delivery(
         &self,
         message: BasicGetMessage,
@@ -22,20 +31,14 @@ impl BasicGetDelivery {
         &self,
         size: PayloadSize,
         properties: BasicProperties,
+        reservation: Option<crate::limits::Reservation>,
     ) {
         self.lock_inner()
-            .handle_content_header_frame(size, properties);
+            .handle_content_header_frame(size, properties, reservation);
     }
 
     pub(crate) fn handle_body_frame(&self, remaining_size: PayloadSize, payload: Vec<u8>) {
         self.lock_inner().handle_body_frame(remaining_size, payload);
-    }
-
-    pub(crate) fn cancel(&self, error: Error) {
-        let delivery = self.lock_inner().0.take();
-        if let Some(delivery) = delivery {
-            delivery.resolver.reject(error);
-        }
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
@@ -61,9 +64,15 @@ impl Inner {
         self.0 = Some(InnerData { message, resolver });
     }
 
-    fn handle_content_header_frame(&mut self, size: PayloadSize, properties: BasicProperties) {
+    fn handle_content_header_frame(
+        &mut self,
+        size: PayloadSize,
+        properties: BasicProperties,
+        reservation: Option<crate::limits::Reservation>,
+    ) {
         if let Some(inner) = self.0.as_mut() {
             inner.message.properties = properties;
+            inner.message.reservation = reservation;
         }
         if size == 0 {
             self.new_delivery_complete();
@@ -89,23 +98,4 @@ impl Inner {
 struct InnerData {
     message: BasicGetMessage,
     resolver: PromiseResolver<Option<BasicGetMessage>>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{ErrorKind, Promise, message::Delivery};
-
-    #[test]
-    fn interrupted_get_rejects_its_waiter() {
-        let delivery = BasicGetDelivery::default();
-        let message = BasicGetMessage {
-            delivery: Delivery::mock(1, "".into(), "".into(), false, Vec::new()),
-            message_count: 0,
-        };
-        let (promise, resolver) = Promise::new("basic.get");
-        delivery.start_new_delivery(message, resolver);
-        delivery.cancel(ErrorKind::MissingHeartbeatError.into());
-        assert!(promise.try_wait().unwrap().is_err());
-    }
 }

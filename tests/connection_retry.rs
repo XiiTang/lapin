@@ -40,7 +40,7 @@ async fn canceling_pending_connect_aborts_tcp_dial() {
     let dial = async move |_, _| {
         let _guard = DialDrop(dropped_tx.clone());
         let _ = started_tx.send(());
-        std::future::pending().await
+        std::future::pending::<lapin::Result<futures_lite::io::Cursor<Vec<u8>>>>().await
     };
     let mut connection = Box::pin(Connection::connector(
         "amqp://127.0.0.1".parse().unwrap(),
@@ -301,7 +301,10 @@ async fn recover_and_close(
 #[tokio::test]
 async fn unlimited_server_offer_keeps_buffers_bounded() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -355,7 +358,10 @@ async fn unlimited_server_offer_keeps_buffers_bounded() {
 #[tokio::test]
 async fn outbound_handshake_frame_grows_past_initial_buffer() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -431,7 +437,10 @@ async fn inbound_handshake_frame_grows_past_initial_buffer() {
     const INITIAL_BUFFER_SIZE: usize = 64 * 1024;
     let challenge = (0..100 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let expected = challenge.clone();
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
@@ -556,7 +565,10 @@ async fn uri_connection_timeout_bounds_the_dial() {
 #[tokio::test]
 async fn oversized_outbound_handshake_frame_fails_instead_of_retrying_forever() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -572,14 +584,22 @@ async fn oversized_outbound_handshake_frame_fails_instead_of_retrying_forever() 
     .await
     .expect("oversized outbound frame left connect pending")
     .unwrap_err();
-    assert!(matches!(error.kind(), ErrorKind::SerialisationError(_)));
+    assert!(
+        matches!(error.kind(), ErrorKind::OutboundLimitExceeded {
+        limit: lapin::OutboundLimit::FrameBytes, maximum: 16_777_216, observed,
+    } if *observed > 16_777_216),
+        "{error}"
+    );
     server.join().unwrap();
 }
 
 #[tokio::test]
 async fn oversized_inbound_header_fails_before_payload_arrives() {
     let listener = listener();
-    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let uri = format!(
+        "amqp://{}/%2f?frame_max=16777216",
+        listener.local_addr().unwrap()
+    );
     let server = thread::spawn(move || {
         let mut stream = accept(&listener);
         read_header(&mut stream);
@@ -593,7 +613,16 @@ async fn oversized_inbound_header_fails_before_payload_arrives() {
     .await
     .expect("oversized inbound frame left connect pending")
     .unwrap_err();
-    assert!(matches!(error.kind(), ErrorKind::ProtocolError(_)));
+    assert!(
+        matches!(
+            error.kind(),
+            ErrorKind::FrameTooLarge {
+                maximum: 16_777_216,
+                observed: 16_777_225,
+            }
+        ),
+        "{error}"
+    );
     server.join().unwrap();
 }
 
@@ -1096,7 +1125,7 @@ async fn initial_half_close_rejects_when_retries_are_exhausted() {
         .expect("exhausted connection stayed pending")
         .unwrap_err();
         assert!(matches!(error.kind(), ErrorKind::IOError(error)
-            if error.kind() == std::io::ErrorKind::ConnectionAborted));
+            if error.kind() == std::io::ErrorKind::UnexpectedEof));
         server.join().unwrap();
     }
 }
@@ -1133,6 +1162,358 @@ async fn half_close_after_start_rejects_instead_of_replaying_authentication() {
     .expect("handshake stayed pending after EOF")
     .unwrap_err();
     assert!(matches!(error.kind(), ErrorKind::IOError(error)
-        if error.kind() == std::io::ErrorKind::ConnectionAborted));
+        if error.kind() == std::io::ErrorKind::UnexpectedEof));
     server.join().unwrap();
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PausedClose {
+    Peer,
+    Local,
+    Reuse,
+    Race,
+    Reject,
+}
+
+#[tokio::test]
+async fn peer_close_retires_paused_publish_and_receives_close_ok() {
+    paused_close(PausedClose::Peer).await;
+}
+
+#[tokio::test]
+async fn local_close_retires_paused_publish_and_keeps_sibling_writable() {
+    paused_close(PausedClose::Local).await;
+}
+
+#[tokio::test]
+async fn locally_closed_paused_channel_number_can_publish_again() {
+    paused_close(PausedClose::Reuse).await;
+}
+
+#[tokio::test]
+async fn paused_publish_racing_peer_close_cannot_precede_close_ok() {
+    paused_close(PausedClose::Race).await;
+}
+
+#[tokio::test]
+async fn paused_publish_allows_the_rejection_close_write() {
+    paused_close(PausedClose::Reject).await;
+}
+
+async fn paused_close(case: PausedClose) {
+    use amq_protocol::protocol::{
+        basic,
+        channel::{self, AMQPMethod as Method},
+        confirm,
+    };
+    let listener = listener();
+    let uri = format!("amqp://{}", listener.local_addr().unwrap());
+    let (paused, ready) = std::sync::mpsc::channel();
+    let (acknowledged, received) = std::sync::mpsc::channel();
+    let (queued, close) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        read_header(&mut stream);
+        send_start(&mut stream);
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::StartOk(_)
+        ));
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::Tune(connection::Tune {
+                channel_max: if case == PausedClose::Reuse { 1 } else { 2 },
+                frame_max: 4096,
+                heartbeat: 0,
+            }),
+        );
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::TuneOk(_)
+        ));
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::Open(_)
+        ));
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::OpenOk(connection::OpenOk {}),
+        );
+        let send = |stream: &mut TcpStream, method| {
+            let frame = AMQPFrame::Method(1, AMQPClass::Channel(method));
+            let bytes = gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0;
+            stream.write_all(&bytes).unwrap();
+        };
+        let read = |stream: &mut TcpStream| match read_frame(stream, 4096) {
+            AMQPFrame::Method(1, AMQPClass::Channel(method)) => method,
+            frame => panic!("unexpected frame: {frame:?}"),
+        };
+        assert!(matches!(read(&mut stream), Method::Open(_)));
+        send(&mut stream, Method::OpenOk(channel::OpenOk {}));
+        if case != PausedClose::Reuse {
+            assert!(matches!(
+                read_frame(&mut stream, 4096),
+                AMQPFrame::Method(1, AMQPClass::Confirm(confirm::AMQPMethod::Select(_)))
+            ));
+            let reply = AMQPFrame::Method(
+                1,
+                AMQPClass::Confirm(confirm::AMQPMethod::SelectOk(confirm::SelectOk {})),
+            );
+            stream
+                .write_all(&gen_frame(&reply)(Vec::new().into()).unwrap().into_inner().0)
+                .unwrap();
+        }
+        send(&mut stream, Method::Flow(channel::Flow { active: false }));
+        assert!(matches!(read(&mut stream), Method::FlowOk(ok) if !ok.active));
+        paused.send(()).unwrap();
+        if case == PausedClose::Reject {
+            close.recv_timeout(TIMEOUT).unwrap();
+            let ack = AMQPFrame::Method(
+                1,
+                AMQPClass::Basic(basic::AMQPMethod::Ack(basic::Ack {
+                    delivery_tag: 2,
+                    multiple: false,
+                })),
+            );
+            stream
+                .write_all(&gen_frame(&ack)(Vec::new().into()).unwrap().into_inner().0)
+                .unwrap();
+            assert!(matches!(read(&mut stream), Method::Close(close) if close.reply_code == 406));
+            let mut byte = [0];
+            assert_eq!(stream.read(&mut byte).unwrap(), 0);
+            return;
+        }
+        if matches!(case, PausedClose::Peer | PausedClose::Race) {
+            close.recv_timeout(TIMEOUT).unwrap();
+            send(
+                &mut stream,
+                Method::Close(channel::Close {
+                    reply_code: 404,
+                    reply_text: "gone".into(),
+                    class_id: 60,
+                    method_id: 40,
+                }),
+            );
+            assert!(matches!(read(&mut stream), Method::CloseOk(_)));
+        } else {
+            let id = if case == PausedClose::Local { 2 } else { 1 };
+            let open = |stream: &mut TcpStream| {
+                assert!(
+                    matches!(read_frame(stream, 4096), AMQPFrame::Method(n, AMQPClass::Channel(Method::Open(_))) if n == id)
+                );
+                let reply =
+                    AMQPFrame::Method(id, AMQPClass::Channel(Method::OpenOk(channel::OpenOk {})));
+                stream
+                    .write_all(&gen_frame(&reply)(Vec::new().into()).unwrap().into_inner().0)
+                    .unwrap();
+            };
+            if case == PausedClose::Local {
+                open(&mut stream);
+            }
+            assert!(matches!(read(&mut stream), Method::Close(_)));
+            if case == PausedClose::Local {
+                // A crossing Flow after Close must be discarded.
+                send(&mut stream, Method::Flow(channel::Flow { active: false }));
+            }
+            send(&mut stream, Method::CloseOk(channel::CloseOk {}));
+            if case == PausedClose::Reuse {
+                open(&mut stream);
+            }
+            assert!(
+                matches!(read_frame(&mut stream, 4096), AMQPFrame::Method(n, AMQPClass::Basic(basic::AMQPMethod::Publish(_))) if n == id)
+            );
+            assert!(matches!(read_frame(&mut stream, 4096), AMQPFrame::Header(n, _) if n == id));
+            assert!(
+                matches!(read_frame(&mut stream, 4096), AMQPFrame::Body(n, body) if n == id && &body[..] == b"live")
+            );
+        }
+        acknowledged.send(()).unwrap();
+        assert!(matches!(
+            read_method(&mut stream),
+            connection::AMQPMethod::Close(_)
+        ));
+        send_method(
+            &mut stream,
+            connection::AMQPMethod::CloseOk(connection::CloseOk {}),
+        );
+    });
+    let connection =
+        Connection::connect_with_runtime(&uri, properties(0), Runtime::tokio_current())
+            .await
+            .unwrap();
+    let channel = connection.create_channel().await.unwrap();
+    if case != PausedClose::Reuse {
+        channel.confirm_select(Default::default()).await.unwrap();
+    }
+    tokio::task::spawn_blocking(move || ready.recv_timeout(TIMEOUT))
+        .await
+        .unwrap()
+        .unwrap();
+    let sibling = if case == PausedClose::Local {
+        Some(connection.create_channel().await.unwrap())
+    } else {
+        None
+    };
+    let (confirmed, confirmation) = tokio::sync::oneshot::channel();
+    let publish = move |channel: lapin::Channel| {
+        channel
+            .basic_publish_split_completion(
+                "".into(),
+                "queue".into(),
+                Default::default(),
+                b"paused",
+                Default::default(),
+                move |result| {
+                    let _ = confirmed.send(result);
+                },
+            )
+            .unwrap()
+    };
+    let live = match case {
+        PausedClose::Reuse => {
+            channel.close(200, "done".into()).await.unwrap();
+            // CloseOk schedules removal on the RPC worker. Wait for the
+            // single number to be released before testing its new flow.
+            Some(
+                tokio::time::timeout(TIMEOUT, async {
+                    loop {
+                        match connection.create_channel().await {
+                            Err(e) if matches!(e.kind(), ErrorKind::ChannelsLimitReached) => {
+                                tokio::task::yield_now().await
+                            }
+                            result => break result.unwrap(),
+                        }
+                    }
+                })
+                .await
+                .unwrap(),
+            )
+        }
+        PausedClose::Local | PausedClose::Peer | PausedClose::Race | PausedClose::Reject => {
+            let write = if case == PausedClose::Race {
+                race_close(channel.clone(), queued, publish).await
+            } else {
+                let mut write = publish(channel.clone());
+                assert!(
+                    std::pin::Pin::new(&mut write)
+                        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                        .is_pending()
+                );
+                if matches!(case, PausedClose::Peer | PausedClose::Reject) {
+                    queued.send(()).unwrap();
+                } else {
+                    channel.close(200, "done".into()).await.unwrap();
+                }
+                write
+            };
+            let error = tokio::time::timeout(TIMEOUT, write)
+                .await
+                .unwrap()
+                .unwrap_err();
+            let confirm = tokio::time::timeout(TIMEOUT, confirmation)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            if case == PausedClose::Reject {
+                for failure in [error, confirm] {
+                    assert!(
+                        matches!(failure.kind(), ErrorKind::ProtocolViolation(e) if e.get_id() == 406)
+                    );
+                }
+                server.join().unwrap();
+                return;
+            }
+            if case == PausedClose::Local {
+                for failure in [error, confirm] {
+                    assert!(matches!(failure.kind(), ErrorKind::InvalidChannelState(..)));
+                }
+            } else {
+                assert!(matches!(confirm.kind(), ErrorKind::ProtocolError(_)));
+                if case == PausedClose::Peer {
+                    assert!(matches!(error.kind(), ErrorKind::ProtocolError(_)));
+                }
+                assert!(
+                    matches!(error.remote_close(), Some(lapin::RemoteClose::Channel(close)) if close.reply_code == 404)
+                );
+            }
+            sibling
+        }
+    };
+    if let Some(live) = &live {
+        assert_eq!(live.id(), if case == PausedClose::Reuse { 1 } else { 2 });
+        let _confirm = tokio::time::timeout(
+            TIMEOUT,
+            live.basic_publish(
+                "".into(),
+                "queue".into(),
+                Default::default(),
+                b"live",
+                Default::default(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+    tokio::task::spawn_blocking(move || received.recv_timeout(TIMEOUT))
+        .await
+        .unwrap()
+        .unwrap();
+    connection.close(200, "done".into()).await.unwrap();
+    server.join().unwrap();
+}
+
+// Stop the publisher after confirm registration. On this current-thread
+// runtime the next single frame is CloseOk. Hold it until enqueue returns.
+async fn race_close(
+    channel: lapin::Channel,
+    queued: std::sync::mpsc::Sender<()>,
+    publish: impl FnOnce(lapin::Channel) -> lapin::Completion<()> + Send + 'static,
+) -> lapin::Completion<()> {
+    use tracing_subscriber::prelude::*;
+    struct Gate {
+        message: &'static str,
+        signal: std::sync::mpsc::Sender<()>,
+        wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Gate {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "message" && format!("{value:?}") == self.message {
+                        self.signal.send(()).unwrap();
+                        self.wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                    }
+                },
+            );
+        }
+    }
+    let (resume, start) = std::sync::mpsc::channel();
+    let (sent, done) = std::sync::mpsc::channel();
+    let _close = tracing_subscriber::registry()
+        .with(Gate {
+            message: "send_frame",
+            signal: resume,
+            wait: done.into(),
+        })
+        .set_default();
+    tokio::task::spawn_blocking(move || {
+        let _publish = tracing_subscriber::registry()
+            .with(Gate {
+                message: "send_frames",
+                signal: queued,
+                wait: start.into(),
+            })
+            .set_default();
+        let write = publish(channel);
+        sent.send(()).unwrap();
+        write
+    })
+    .await
+    .unwrap()
 }
