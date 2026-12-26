@@ -2312,3 +2312,17 @@ has_consumer string lookup and refuse oversized names before conversion.
 Exercise registration, cancellation, topology removal and content header
 lookups in the unit and content_header_frame_max suites. Boundless checks
 the original bytes on delivery, Get and return replay with a controlled peer.
+
+## Bound multiple publisher confirms (#2506)
+
+Inherited from 4.13.1 (b26ca483). A multiple Basic.Ack or Basic.Nack
+beyond the last issued tag could settle every pending publication with
+a result the broker did not establish. Check the upper bound under the
+pending lock before removing any entry. Keep the existing 406 rejection
+path for bad confirms, the zero all-pending path and valid ranges whose
+upper tag was already settled. Reuse the range check from c38cffd.
+
+Regression in multiple_ack_or_nack_beyond_the_last_published_tag_is_refused
+covers both decisions, empty and nonempty queues, valid bounds and all-pending.
+Not reported upstream by the owner's decision. Recheck with each Lapin
+update and retire the check once upstream enforces the bound.
