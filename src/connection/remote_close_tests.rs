@@ -1017,3 +1017,99 @@ async fn connection_close_interrupting_control_content_is_rejected() {
     check(&fixture.connection.status().error().unwrap(), &expected);
     fixture.stop().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn channel_replies_are_queued_before_the_connection_close_worker_runs() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    let id = channel.id();
+    let dispatch = |method| {
+        fixture
+            .channels
+            .handle_frame(AMQPFrame::Method(id, AMQPClass::Channel(method)))
+            .unwrap();
+    };
+    dispatch(channel::AMQPMethod::Flow(channel::Flow { active: false }));
+    dispatch(channel::AMQPMethod::Close(channel::Close {
+        reply_code: 406,
+        reply_text: "refused".into(),
+        class_id: 60,
+        method_id: 110,
+    }));
+    let closing = fixture
+        .connection
+        .close_completion(200, "done".into())
+        .unwrap();
+
+    // No await so far. Neither the RPC worker nor a spawned reply can
+    // have made progress on this runtime.
+    assert_eq!(fixture.rpc.peer_replies(), 2);
+    let flow = fixture.frames.pop().expect("FlowOk queued during dispatch");
+    assert!(
+        matches!(&*flow, AMQPFrame::Method(n, AMQPClass::Channel(channel::AMQPMethod::FlowOk(ok))) if *n == id && !ok.active)
+    );
+    let ack = fixture
+        .frames
+        .pop()
+        .expect("CloseOk queued during dispatch");
+    assert!(
+        matches!(&*ack, AMQPFrame::Method(n, AMQPClass::Channel(channel::AMQPMethod::CloseOk(_))) if *n == id)
+    );
+    flow.into_serialized_frame(1).1.resolve();
+    ack.into_serialized_frame(1).1.resolve();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let close = loop {
+            if let Some(frame) = fixture.frames.pop() {
+                break frame;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(matches!(&*close, AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(c))) if c.reply_code == 200));
+        close.into_serialized_frame(1).1.resolve();
+        fixture.channels.handle_frame(AMQPFrame::Method(0,
+            AMQPClass::Connection(connection::AMQPMethod::CloseOk(connection::CloseOk {})))).unwrap();
+        closing.await.unwrap();
+        while fixture.rpc.peer_replies() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_channel_acknowledgement_still_ends_the_connection() {
+    let fixture = Fixture::new();
+    let channel = fixture.channel();
+    fixture
+        .channels
+        .handle_frame(AMQPFrame::Method(
+            channel.id(),
+            AMQPClass::Channel(channel::AMQPMethod::Close(channel::Close {
+                reply_code: 200,
+                reply_text: "done".into(),
+                class_id: 0,
+                method_id: 0,
+            })),
+        ))
+        .unwrap();
+    let ack = fixture.frames.pop().expect("queued CloseOk");
+    assert!(matches!(
+        &*ack,
+        AMQPFrame::Method(_, AMQPClass::Channel(channel::AMQPMethod::CloseOk(_)))
+    ));
+    ack.reject(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !fixture.connection.status().errored() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let error = fixture.connection.status().error().unwrap();
+    assert!(
+        matches!(error.kind(), ErrorKind::IOError(e) if e.kind() == std::io::ErrorKind::BrokenPipe)
+    );
+    assert_eq!(fixture.rpc.peer_replies(), 0);
+    fixture.stop().await;
+}

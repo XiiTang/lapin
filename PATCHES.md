@@ -2426,3 +2426,39 @@ handshake with the same reserved error even between frame steps, before
 task cancellation can substitute ConnectionAborted. The supplied_driver
 test close_during_async_authentication_retains_peer_facts checks both
 waiters, the route and the Close, alongside the unrelated channel case.
+
+## Queue channel replies during dispatch (Boundless #3707)
+
+Upstream 4.13.1 starts channel shutdown and spawns a future that both
+queues Channel.CloseOk and waits for its write. It similarly defers
+FlowOk. The inherited scheduling window matters to Boundless because
+the Close observer can already have returned a refused Recover to its
+caller. A following disconnect can reach the wire first, even though the
+broker is still owed the channel acknowledgement.
+
+Keep the observer before the channel transition. During dispatch, reserve
+the existing peer-reply count, call the generated completion entry to
+enqueue the acknowledgement, and let the worker await the write. The
+local Connection.Close command follows SetConnectionClosing, which has
+to take the same shutdown guard as dispatch. No wait for socket progress
+is made under that guard. Queue FlowOk before reporting Flow. CancelOk
+already used immediate admission and keeps its capability and tag rules.
+The helper now accepts only a completion result, so none of the three
+handlers can defer admission to the worker.
+
+Keep paused-publish retirement, the channel poison, removal and optional
+error event. The CloseOk send hook now runs in dispatch after enqueue,
+before returning to the parser. A write or admission error still reaches
+the existing connection error path. The 257th outstanding reply still
+selects the limit before admission. Task cancellation still releases
+the count. No change to deadlines, recovery, connection-level CloseOk
+or the separate protocol rejection writer.
+
+Coverage in connection::remote_close_tests checks queue order and counts
+before the worker runs, and a failed acknowledgement write. Also run
+memory_limit_tests, channel_close_deliveries, connection_retry and
+remote_close_observer. Boundless amqp091::tests::ownership::loss::
+disconnect_after_recover_refusal_cannot_overtake_channel_close_ok holds
+the observer across native disconnect submission and checks both exchanges
+on the wire. Unreported by owner decision. Reassess at each release and
+retire when upstream orders both replies before subsequent local close.

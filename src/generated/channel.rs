@@ -1652,10 +1652,6 @@ impl Channel {
         self.on_channel_flow_received(method)
     }
     /// Server confirmation of the current message flow state on the channel.
-    async fn channel_flow_ok(&self, options: ChannelFlowOkOptions) -> Result<()> {
-        self.channel_flow_ok_completion(options)?.await
-    }
-
     /// Admit this operation and return its native completion receiver.
     /// Install a sink before handing the receiver to a bounded waiter.
     fn channel_flow_ok_completion(
@@ -1803,10 +1799,6 @@ impl Channel {
         self.on_channel_close_received(method, close)
     }
     /// Acknowledgement of a `channel.close` request; the channel is now closed.
-    async fn channel_close_ok(&self, error: Option<Error>) -> Result<()> {
-        self.channel_close_ok_completion(error)?.await
-    }
-
     /// Admit this operation and return its native completion receiver.
     /// Install a sink before handing the receiver to a bounded waiter.
     fn channel_close_ok_completion(&self, error: Option<Error>) -> Result<crate::Completion<()>> {

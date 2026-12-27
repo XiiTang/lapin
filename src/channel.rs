@@ -1517,16 +1517,13 @@ impl Channel {
             .as_ref()
             .and_then(|observer| observer.channel_key())
             .unwrap_or_else(|| u64::from(self.id));
+        self.internal_rpc.spawn_peer_reply(|| {
+            self.channel_flow_ok_completion(ChannelFlowOkOptions {
+                active: method.active,
+            })
+        });
         self.events_sender.send_flow(key, method.active);
         self.wake();
-        let channel = self.clone();
-        self.internal_rpc.spawn_peer_reply(|| async move {
-            channel
-                .channel_flow_ok(ChannelFlowOkOptions {
-                    active: method.active,
-                })
-                .await
-        });
         Ok(())
     }
 
@@ -1554,9 +1551,8 @@ impl Channel {
             }).map_err(|error| info!(channel=%self.id, code_to_error=%error, "Channel closed with a non-error code")).ok()
             .map(|error| error.with_remote_close(Some(close)));
         self.start_channel_close(error.clone());
-        let channel = self.clone();
         self.internal_rpc
-            .spawn_peer_reply(|| async move { channel.channel_close_ok(error).await });
+            .spawn_peer_reply(|| self.channel_close_ok_completion(error));
         Ok(())
     }
 
@@ -1800,10 +1796,8 @@ impl Channel {
         if !method.nowait || self.connection_status.accept_consumer_cancel_ok() {
             // Reserve a bounded reply and queue the frame before waking anyone
             // who can immediately reuse the retired tag. Only its write waits.
-            self.internal_rpc.spawn_peer_reply(|| {
-                let written = self.basic_cancel_ok_completion(method.consumer_tag.clone());
-                async move { written?.await }
-            });
+            self.internal_rpc
+                .spawn_peer_reply(|| self.basic_cancel_ok_completion(method.consumer_tag.clone()));
         }
         self.consumers.deregister(&method.consumer_tag);
         Ok(())

@@ -317,13 +317,10 @@ impl InternalRPCHandle {
         self.send(InternalCommand::Spawn(InternalFuture(Box::pin(f))));
     }
 
-    /// Spawns a reply the peer asked for. It counts from here until its
-    /// frame is written, rejected or disposed; the 257th outstanding reply
-    /// ends the connection.
-    pub(crate) fn spawn_peer_reply<F: Future<Output = Result<()>> + Send + 'static>(
-        &self,
-        admit: impl FnOnce() -> F,
-    ) {
+    /// Queue the reply under the same shutdown guard as frame dispatch.
+    /// A local connection close must take that guard before it can enqueue
+    /// its frame. Only the write completion runs on the worker.
+    pub(crate) fn spawn_peer_reply(&self, admit: impl FnOnce() -> Result<crate::Completion<()>>) {
         use std::sync::atomic::Ordering;
         let previous = self.peer_replies.fetch_add(1, Ordering::AcqRel);
         if previous >= PEER_REPLIES {
@@ -339,10 +336,10 @@ impl InternalRPCHandle {
             return;
         }
         let counted = PeerReply(self.peer_replies.clone());
-        let f = admit();
+        let written = admit();
         self.spawn(async move {
             let _counted = counted;
-            f.await
+            written?.await
         });
     }
 
