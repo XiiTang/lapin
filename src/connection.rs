@@ -538,19 +538,6 @@ impl Connection {
     /// Start a caller-owned connector under declared retry and recovery policy.
     /// Every connection attempt invokes the supplied closure. No built-in DNS/TLS
     /// is used. An explicit provider is required and automatic token refresh is forbidden.
-    pub fn from_connector<
-        RK: RuntimeKit + Clone + Send + 'static,
-        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
-    >(
-        uri: AMQPUri,
-        runtime: Runtime<RK>,
-        connect: impl AsyncFn(AMQPUri, Runtime<RK>) -> Result<S> + Send + Sync + 'static,
-        options: ConnectionProperties,
-    ) -> Result<(ConnectionDriver, impl Future<Output = Result<Self>> + Send)> {
-        let (owner, conn, channel0) = Self::from_connector_parts(uri, runtime, connect, options)?;
-        Ok((owner, conn.start(channel0)))
-    }
-
     /// Admit a supplied handshake and expose its native completion receiver.
     pub fn from_connector_completion<
         RK: RuntimeKit + Clone + Send + 'static,

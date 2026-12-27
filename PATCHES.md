@@ -2407,3 +2407,10 @@ Never copy an arbitrary payload or authentication method arguments.
 The negotiation, parsed refusal and wrong route tests above check the
 retained facts. This is fork integration. Retire with equivalent upstream
 errors. No upstream report by owner decision.
+
+## Supplied entry points (Boundless #3665)
+
+Only from_connector_completion is needed for the production handshake.
+Drop the unused future wrapper. The supplied stream constructors still
+drive Server executor and handshake tests as well as supplied_driver and
+connection_close. Review those uses together when changing authentication.
