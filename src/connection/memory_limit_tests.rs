@@ -1430,3 +1430,36 @@ async fn cancellation_acknowledgement_precedes_tag_reuse_when_negotiated() {
         ends(async { tokio::join!(peer, client) }).await;
     }
 }
+
+#[tokio::test]
+async fn subminimum_tune_stops_before_tune_ok() {
+    for frame_max in [1, 4095] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let offer = connection::Tune {
+            channel_max: 8,
+            frame_max,
+            heartbeat: 7,
+        };
+        let peer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            start(&mut stream).await;
+            assert!(matches!(
+                read(&mut stream).await,
+                AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::StartOk(_)))
+            ));
+            send(
+                &mut stream,
+                0,
+                AMQPClass::Connection(connection::AMQPMethod::Tune(offer.clone())),
+            )
+            .await;
+            let mut tail = Vec::new();
+            stream.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty(), "{tail:?}");
+        };
+        let (result, ()) =
+            ends(async { tokio::join!(connect(address, "?frame_max=8192"), peer) }).await;
+        assert_eq!(result.unwrap_err().rejected_tune(), Some(&offer));
+    }
+}

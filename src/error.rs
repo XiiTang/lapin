@@ -24,6 +24,7 @@ pub struct Error {
     kind: ErrorKind,
     driver_stop: bool,
     unexpected_method: bool,
+    rejected_tune: Option<crate::protocol::connection::Tune>,
     notifier: Option<Notifier>,
     remote_close: Option<Arc<ReceivedClose>>,
 }
@@ -179,6 +180,18 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    pub(crate) fn invalid_tune(offer: crate::protocol::connection::Tune) -> Self {
+        Self {
+            rejected_tune: Some(offer),
+            ..Self::unexpected_method("Connection.Tune frame-max below the protocol minimum")
+        }
+    }
+
+    /// The Tune offer refused before TuneOk.
+    pub fn rejected_tune(&self) -> Option<&crate::protocol::connection::Tune> {
+        self.rejected_tune.as_ref()
+    }
+
     pub(crate) fn unexpected_method(message: &'static str) -> Self {
         Self {
             unexpected_method: true,
@@ -190,7 +203,7 @@ impl Error {
         }
     }
 
-    /// A decoded method contradicted the pending subscription or publication.
+    /// A decoded method contradicted the protocol or a pending operation.
     #[must_use]
     pub fn is_unexpected_method(&self) -> bool {
         self.unexpected_method
@@ -443,6 +456,7 @@ impl From<ErrorKind> for Error {
             remote_close: None,
             driver_stop: false,
             unexpected_method: false,
+            rejected_tune: None,
         }
     }
 }

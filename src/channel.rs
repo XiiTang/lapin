@@ -1369,6 +1369,11 @@ impl Channel {
         match step {
             ConnectionStep::StartOk(resolver, connection, auth_provider)
             | ConnectionStep::SecureOk(resolver, connection, auth_provider) => {
+                if (1..crate::configuration::FRAME_MIN_0_9_1).contains(&method.frame_max) {
+                    let error = Error::invalid_tune(method);
+                    resolver.reject(error.clone());
+                    return Err(error);
+                }
                 self.tune_connection_configuration(
                     method.channel_max,
                     method.frame_max,

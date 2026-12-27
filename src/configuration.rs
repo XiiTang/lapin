@@ -141,7 +141,7 @@ struct Inner {
 /// is 8192; the specification, amqplib and amqp091-go use 4096, and a
 /// negotiated value below 8192 is the wire limit both sides keep. A
 /// nonzero proposal below it is raised to it.
-const FRAME_MIN_0_9_1: FrameSize = 4096;
+pub(crate) const FRAME_MIN_0_9_1: FrameSize = 4096;
 
 impl NegotiatedConfig {
     fn new(uri: &AMQPUri, limits: Option<crate::ReceiveLimits>, collect_topology: bool) -> Self {

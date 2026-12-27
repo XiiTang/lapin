@@ -2386,3 +2386,14 @@ Covered by cancellation_acknowledgement_precedes_tag_reuse_when_negotiated,
 the blocked reply drain and 257th reply tests. Inherited omission, with an
 ordering risk in the fork's deferred reply path. Unreported by owner
 decision. Reassess each release for capability and ordering support.
+
+## No TuneOk above an offered maximum (Boundless #2513)
+
+Upstream raises a nonzero offer below the minimum to 4096 before sending
+TuneOk. A Boundless connect must refuse that impossible negotiation. End
+the handshake through the step resolver and I/O error path before Open
+with no further writes and keep the three negotiated inputs for the caller.
+Valid offers, including zero, keep the existing completion path. Covered by
+subminimum_tune_stops_before_tune_ok and the negotiation tests. Inherited,
+unreported by owner decision. Recheck each release for equivalent validation
+and preservation of the rejected offer.
