@@ -320,7 +320,10 @@ impl InternalRPCHandle {
     /// Spawns a reply the peer asked for. It counts from here until its
     /// frame is written, rejected or disposed; the 257th outstanding reply
     /// ends the connection.
-    pub(crate) fn spawn_peer_reply(&self, f: impl Future<Output = Result<()>> + Send + 'static) {
+    pub(crate) fn spawn_peer_reply<F: Future<Output = Result<()>> + Send + 'static>(
+        &self,
+        admit: impl FnOnce() -> F,
+    ) {
         use std::sync::atomic::Ordering;
         let previous = self.peer_replies.fetch_add(1, Ordering::AcqRel);
         if previous >= PEER_REPLIES {
@@ -336,6 +339,7 @@ impl InternalRPCHandle {
             return;
         }
         let counted = PeerReply(self.peer_replies.clone());
+        let f = admit();
         self.spawn(async move {
             let _counted = counted;
             f.await

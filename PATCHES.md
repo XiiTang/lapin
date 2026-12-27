@@ -2372,3 +2372,17 @@ wrong_method_routes_and_control_body_are_connection_exceptions and
 remote_close_tests (including pending calls and synthetic partial content).
 Inherited, unreported by owner decision. Check each release for equivalent
 routing, error codes and Close retention before retiring.
+
+## Cancel acknowledgement before consumer tag reuse (Boundless #2521)
+
+Upstream deregisters first and skips every nowait acknowledgement.
+RabbitMQ retains the tag after a timeout and can reject the replacement
+subscription, closing the connection. Read the boolean server capability
+accept_consumer_cancel_ok on each Start. Preserve silence on nowait without
+it. Reserve a counted peer reply and queue CancelOk before retirement wakes
+Boundless consumers, including ordinary cancellations. Write failure and
+the peer reply limit still end the connection through InternalRPC.
+Covered by cancellation_acknowledgement_precedes_tag_reuse_when_negotiated,
+the blocked reply drain and 257th reply tests. Inherited omission, with an
+ordering risk in the fork's deferred reply path. Unreported by owner
+decision. Reassess each release for capability and ordering support.

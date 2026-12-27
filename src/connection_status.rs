@@ -52,6 +52,14 @@ impl ConnectionStatus {
         true
     }
 
+    pub(crate) fn set_accept_consumer_cancel_ok(&self, offered: bool) {
+        self.write().accept_consumer_cancel_ok = offered;
+    }
+
+    pub(crate) fn accept_consumer_cancel_ok(&self) -> bool {
+        self.read().accept_consumer_cancel_ok
+    }
+
     /// Only a complete Connection.Open write permits a rejection reply
     /// on this transport (AMQP 0-9-1 §2.2.4).
     pub(crate) fn open_written(&self) -> bool {
@@ -296,6 +304,7 @@ struct StateInner {
     handshake: WeakHandshakeResolver,
     state: ConnectionState,
     blocked: bool,
+    accept_consumer_cancel_ok: bool,
     poison: Option<Error>,
     rejection: Option<Error>,
     open_written: bool,

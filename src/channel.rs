@@ -1214,6 +1214,13 @@ impl Channel {
 
         match step {
             ConnectionStep::ProtocolHeader(resolver, mut connection) => {
+                let offered = matches!(
+                    method.server_properties.inner().get(&ShortString::from("capabilities")),
+                    Some(AMQPValue::FieldTable(capabilities))
+                        if matches!(capabilities.inner().get(&ShortString::from("accept_consumer_cancel_ok")), Some(AMQPValue::Boolean(true)))
+                );
+                self.connection_status
+                    .set_accept_consumer_cancel_ok(offered);
                 let configuration = connection.configuration_mut();
                 let auth_provider = configuration.auth_provider.clone();
                 let mechanism = auth_provider.mechanism();
@@ -1505,7 +1512,7 @@ impl Channel {
         self.events_sender.send_flow(key, method.active);
         self.wake();
         let channel = self.clone();
-        self.internal_rpc.spawn_peer_reply(async move {
+        self.internal_rpc.spawn_peer_reply(|| async move {
             channel
                 .channel_flow_ok(ChannelFlowOkOptions {
                     active: method.active,
@@ -1541,7 +1548,7 @@ impl Channel {
         self.start_channel_close(error.clone());
         let channel = self.clone();
         self.internal_rpc
-            .spawn_peer_reply(async move { channel.channel_close_ok(error).await });
+            .spawn_peer_reply(|| async move { channel.channel_close_ok(error).await });
         Ok(())
     }
 
@@ -1782,13 +1789,15 @@ impl Channel {
     }
 
     fn on_basic_cancel_received(&self, method: protocol::basic::Cancel) -> Result<()> {
-        self.consumers.deregister(&method.consumer_tag);
-        if !method.nowait {
-            let channel = self.clone();
-            self.internal_rpc.spawn_peer_reply(async move {
-                channel.basic_cancel_ok(method.consumer_tag).await
+        if !method.nowait || self.connection_status.accept_consumer_cancel_ok() {
+            // Reserve a bounded reply and queue the frame before waking anyone
+            // who can immediately reuse the retired tag. Only its write waits.
+            self.internal_rpc.spawn_peer_reply(|| {
+                let written = self.basic_cancel_ok_completion(method.consumer_tag.clone());
+                async move { written?.await }
             });
         }
+        self.consumers.deregister(&method.consumer_tag);
         Ok(())
     }
 

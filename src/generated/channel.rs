@@ -675,10 +675,6 @@ impl Channel {
         self.on_basic_cancel_received(method)
     }
     /// Server confirmation that the consumer identified by the consumer tag has been cancelled.
-    async fn basic_cancel_ok(&self, consumer_tag: ShortString) -> Result<()> {
-        self.basic_cancel_ok_completion(consumer_tag)?.await
-    }
-
     /// Admit this operation and return its native completion receiver.
     /// Install a sink before handing the receiver to a bounded waiter.
     fn basic_cancel_ok_completion(

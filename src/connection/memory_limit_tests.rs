@@ -73,6 +73,9 @@ async fn read_method(stream: &mut TcpStream) -> AMQPFrame {
     }
 }
 async fn start(stream: &mut TcpStream) {
+    start_with(stream, FieldTable::default()).await;
+}
+async fn start_with(stream: &mut TcpStream, server_properties: FieldTable) {
     let mut header = [0; 8];
     stream.read_exact(&mut header).await.unwrap();
     assert_eq!(&header, b"AMQP\0\0\x09\x01");
@@ -80,6 +83,7 @@ async fn start(stream: &mut TcpStream) {
         stream,
         0,
         AMQPClass::Connection(connection::AMQPMethod::Start(connection::Start {
+            server_properties,
             version_major: 0,
             version_minor: 9,
             mechanisms: "PLAIN".into(),
@@ -92,8 +96,24 @@ async fn start(stream: &mut TcpStream) {
 /// Start, Tune offering `frame_max` and `heartbeat`, and the client's TuneOk,
 /// which agrees on `agreed`, and Open, with OpenOk left to the caller.
 async fn tuned(listener: TcpListener, frame_max: u32, heartbeat: u16, agreed: u32) -> TcpStream {
+    tune_with(
+        listener,
+        frame_max,
+        heartbeat,
+        agreed,
+        FieldTable::default(),
+    )
+    .await
+}
+async fn tune_with(
+    listener: TcpListener,
+    frame_max: u32,
+    heartbeat: u16,
+    agreed: u32,
+    properties: FieldTable,
+) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
-    start(&mut stream).await;
+    start_with(&mut stream, properties).await;
     assert!(matches!(
         read(&mut stream).await,
         AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::StartOk(_)))
@@ -1326,6 +1346,86 @@ async fn wrong_method_routes_and_control_body_are_connection_exceptions() {
             let _channel = connection.create_channel().await.unwrap();
             go.send(()).unwrap();
             until(|| connection.status().errored()).await;
+        };
+        ends(async { tokio::join!(peer, client) }).await;
+    }
+}
+
+#[tokio::test]
+async fn cancellation_acknowledgement_precedes_tag_reuse_when_negotiated() {
+    for (capability, nowait, reply) in [
+        (None, true, false),
+        (Some(false), true, false),
+        (Some(true), true, true),
+        (None, false, true),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = async {
+            let mut properties = FieldTable::default();
+            if let Some(accept) = capability {
+                let mut capabilities = FieldTable::default();
+                capabilities.insert(
+                    "accept_consumer_cancel_ok".into(),
+                    AMQPValue::Boolean(accept),
+                );
+                properties.insert("capabilities".into(), capabilities.into());
+            }
+            let mut stream = tune_with(listener, 8192, 0, 8192, properties).await;
+            send(
+                &mut stream,
+                0,
+                AMQPClass::Connection(connection::AMQPMethod::OpenOk(connection::OpenOk {})),
+            )
+            .await;
+            open_channel(&mut stream, 1).await;
+            for first in [true, false] {
+                assert!(
+                    matches!(read_method(&mut stream).await, AMQPFrame::Method(1,AMQPClass::Basic(basic::AMQPMethod::Consume(c))) if c.consumer_tag.as_str()=="c")
+                );
+                send(
+                    &mut stream,
+                    1,
+                    AMQPClass::Basic(basic::AMQPMethod::ConsumeOk(basic::ConsumeOk {
+                        consumer_tag: "c".into(),
+                    })),
+                )
+                .await;
+                if first {
+                    send(
+                        &mut stream,
+                        1,
+                        AMQPClass::Basic(basic::AMQPMethod::Cancel(basic::Cancel {
+                            consumer_tag: "c".into(),
+                            nowait,
+                        })),
+                    )
+                    .await;
+                    if reply {
+                        assert!(
+                            matches!(read_method(&mut stream).await, AMQPFrame::Method(1,AMQPClass::Basic(basic::AMQPMethod::CancelOk(ok))) if ok.consumer_tag.as_str()=="c")
+                        );
+                    }
+                }
+            }
+            close(&mut stream).await;
+        };
+        let client = async {
+            let connection = connect(address, "").await.unwrap();
+            let channel = connection.create_channel().await.unwrap();
+            let consume = || {
+                channel.basic_consume(
+                    "q".into(),
+                    "c".into(),
+                    BasicConsumeOptions::default(),
+                    FieldTable::default(),
+                )
+            };
+            let first = consume().await.unwrap();
+            first.retired().await;
+            assert!(first.retired_before_cancel());
+            let _replacement = consume().await.unwrap();
+            connection.close(200, "ok".into()).await.unwrap();
         };
         ends(async { tokio::join!(peer, client) }).await;
     }

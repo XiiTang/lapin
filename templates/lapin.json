@@ -553,6 +553,7 @@
     },
     "cancel-ok": {
       "metadata": {
+        "completion_only": true,
         "state": [
           { "name": "requested_tag", "type": "ShortString" },
           { "name": "target", "type": "Option<Consumer>" }
