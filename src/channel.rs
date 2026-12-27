@@ -820,6 +820,9 @@ impl Channel {
             return Err(self.connection_status.error().unwrap_or(error));
         }
         if !self.connection_status.open_written() {
+            // There is no Close write before Open. The handshake may be
+            // between steps with no resolver in Frames.
+            self.connection_status.reject_handshake(error.clone());
             return Err(error);
         }
         let handshake = self.connection_status.defer_handshake_close(error.clone());

@@ -2420,3 +2420,9 @@ the terminal error. Its one shared projection can retain both the original
 Close and the wire route. Existing observers keep their rejection callback.
 Covered by connection_close_context_precedes_rejection_effects in the fork
 and Server. Part of the same fork integration and retirement condition.
+
+Before Open the rejected frame has no Close write. Resolve any live
+handshake with the same reserved error even between frame steps, before
+task cancellation can substitute ConnectionAborted. The supplied_driver
+test close_during_async_authentication_retains_peer_facts checks both
+waiters, the route and the Close, alongside the unrelated channel case.

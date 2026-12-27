@@ -582,30 +582,37 @@ async fn close_during_async_authentication_retains_peer_facts() {
                 .unwrap()
                 .unwrap_err();
             let handshake = result.unwrap().unwrap_err();
-            if route == 0 {
-                assert!(
-                    matches!(handshake.kind(), lapin::ErrorKind::ProtocolError(error)
-                    if error.get_id() == 403),
-                    "route={route}, eof={eof_after_start}, handshake={handshake:?}, driver={driver:?}"
-                );
-            } else {
-                assert!(matches!(handshake.kind(), lapin::ErrorKind::IOError(cause)
-                    if cause.kind() == io::ErrorKind::ConnectionAborted));
-            }
-            if route == 0 {
-                // The accepted Close is the connection's selected end: the
-                // driver's error result is that end, not the later EOF.
-                assert!(
-                    matches!(driver.kind(), lapin::ErrorKind::ProtocolError(error)
-                    if error.get_id() == 403),
-                    "route={route}, eof={eof_after_start}, driver={driver:?}"
-                );
-            } else {
-                if route == 1 {
-                    assert!(
-                        matches!(driver.kind(), lapin::ErrorKind::ProtocolViolation(e) if e.get_id() == 503)
-                    );
-                } else {
+            match route {
+                0 => {
+                    for end in [&handshake, &driver] {
+                        assert!(
+                            matches!(end.kind(), lapin::ErrorKind::ProtocolError(error)
+                        if error.get_id() == 403),
+                            "accepted Close, eof={eof_after_start}, end={end:?}"
+                        );
+                    }
+                }
+                1 => {
+                    for end in [&handshake, &driver] {
+                        assert!(
+                            matches!(end.kind(), lapin::ErrorKind::ProtocolViolation(error)
+                        if error.get_id() == 503),
+                            "misrouted Close, eof={eof_after_start}, end={end:?}"
+                        );
+                        assert!(matches!(
+                            end.rejected_frame(),
+                            Some(lapin::RejectedFrame::Method {
+                                channel: 7,
+                                class_id: 10,
+                                method_id: 50,
+                                ..
+                            })
+                        ));
+                    }
+                }
+                _ => {
+                    assert!(matches!(handshake.kind(), lapin::ErrorKind::IOError(cause)
+                        if cause.kind() == io::ErrorKind::ConnectionAborted));
                     assert!(matches!(driver.kind(), lapin::ErrorKind::InvalidChannel(7)));
                 }
             }
