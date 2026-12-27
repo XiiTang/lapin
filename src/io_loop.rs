@@ -59,7 +59,7 @@ pub(crate) struct IoLoop<
     half_closed: bool,
     first_connection: bool,
     rejected_frame: Option<Error>,
-    /// An oversized frame prefix was refused with an admitted rejection.
+    /// Input that cannot be consumed has an admitted rejection.
     /// The prefix stays unconsumed, so nothing more is read or parsed while
     /// its Close is written.
     refusing: bool,
@@ -601,9 +601,13 @@ impl<
         // Keep I/O and its RPC scope alive until that close's write completion
         // applies the original error. Later input can abandon the attempt, but
         // shared shutdown ownership prevents any of its native side effects.
-        // A refused oversized prefix reads no later input; its error reaches
+        // Refused input reads no later input; its error reaches
         // here from both parse entries, and only the first hands it off.
-        let refused = self.refusing && matches!(error.kind(), ErrorKind::FrameTooLarge { .. });
+        let refused = self.refusing
+            && matches!(
+                error.kind(),
+                ErrorKind::FrameTooLarge { .. } | ErrorKind::ProtocolViolation(_)
+            );
         if (matches!(error.kind(), ErrorKind::ProtocolViolation(_)) || refused)
             && self.connection_status.open_written()
             && self.rejected_frame.is_none()
@@ -954,6 +958,40 @@ impl<
         end.is_none_or(|end| end == protocol::constants::FRAME_END)
     }
 
+    fn refuse_input(
+        &mut self,
+        connection_killswitch: &KillSwitch,
+        error: Error,
+    ) -> Result<Option<AMQPFrame>> {
+        match self.channels.reject_input(error) {
+            Ok(error) => {
+                self.refusing = true;
+                Err(error)
+            }
+            Err(error) => self
+                .critical_error(connection_killswitch, error)
+                .map(|_| None),
+        }
+    }
+
+    // Only a complete, correctly delimited frame permits a typed refusal.
+    fn malformed_input(&self) -> Option<Error> {
+        use protocol::{AMQPError, AMQPHardError, constants::*};
+        let (size, _) = self.next_frame_size()?;
+        let context = self.receive_buffer.parsing_context();
+        let (kind, message) = match *context.iter().next()? {
+            FRAME_HEADER => (AMQPHardError::UNEXPECTEDFRAME, "malformed content header"),
+            FRAME_HEARTBEAT => (AMQPHardError::FRAMEERROR, "heartbeat with payload"),
+            _ => return None,
+        };
+        if !self.connection_status.open_written()
+            || context.iter().nth(usize::try_from(size - 1).ok()?).copied() != Some(FRAME_END)
+        {
+            return None;
+        }
+        Some(ErrorKind::ProtocolViolation(AMQPError::new(kind.into(), message.into())).into())
+    }
+
     fn parse(&mut self, connection_killswitch: &KillSwitch) -> Result<Option<AMQPFrame>> {
         #[cfg(test)]
         self.configuration
@@ -968,17 +1006,7 @@ impl<
                 .into();
                 if self.refuses_with_close(size) {
                     error!(bytes = size, "received large frame");
-                    match self.channels.reject_oversized_frame(error) {
-                        Ok(error) => {
-                            self.refusing = true;
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            return self
-                                .critical_error(connection_killswitch, error)
-                                .map(|_| None);
-                        }
-                    }
+                    return self.refuse_input(connection_killswitch, error);
                 }
                 return self
                     .critical_error(connection_killswitch, error)
@@ -995,6 +1023,9 @@ impl<
             }
             Err(e) => {
                 if !e.is_incomplete() {
+                    if let Some(error) = self.malformed_input() {
+                        return self.refuse_input(connection_killswitch, error);
+                    }
                     error!("AMQP parse error");
                     self.critical_error(connection_killswitch, ErrorKind::ParsingError(e).into())?;
                 }

@@ -324,11 +324,9 @@ impl Channels {
         self.events.parse_stopped();
     }
 
-    /// Refuses a known frame type above the frame ceiling from its prefix
-    /// through the same guarded admission as a parsed rejection: Ok with
-    /// the admitted rejection, which requests Connection.Close(501), or Err
-    /// with the end already selected in its place.
-    pub(crate) fn reject_oversized_frame(&self, error: Error) -> Result<Error> {
+    /// Reserve a refusal for input the parser cannot consume. Stop reading
+    /// while its Close is written. An earlier shutdown still wins.
+    pub(crate) fn reject_input(&self, error: Error) -> Result<Error> {
         let _shutdown = self.connection_status.shutdown_guard();
         let unselected = self.connection_status.rejection().is_none();
         let error = self

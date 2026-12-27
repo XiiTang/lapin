@@ -2345,3 +2345,16 @@ tests allow it once at the head and still check each of the 70 Unblocked
 frames and the channel reply. The AMQP 0-9-1 receive backpressure tests
 are fork additions. No production change. Reassess with event dispatch
 changes. Not reported upstream by the owner's decision.
+
+## Delimited malformed frames (Boundless #2520, #2514)
+
+Upstream stops I/O on parse failure. After writing Open, a complete
+heartbeat with payload or malformed content header now uses the same
+guarded refusal as oversized input (501 or 505 respectively). Stop reading
+the offending bytes, keep the failure while writing Close and retain the
+old silent stop before Open, on bad delimiters and for other parsing errors.
+Boundless needs the frame refusal for Get, consumers and returned messages
+and the peer needs the connection exception. Tested on both sides of Open
+by parsed_rejections_answer_only_after_open_is_written. Inherited, unreported
+by owner decision. Recheck each release and retire when both failures are
+answered without delivering malformed properties.

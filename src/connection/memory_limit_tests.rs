@@ -1207,7 +1207,23 @@ async fn parsed_rejections_answer_only_after_open_is_written() {
     let mut header = vec![2, 0, 0, 0, 0, 0, 14, 0, 60];
     header.extend([0; 12]);
     header.push(0xce);
-    for (frame, code) in [(vec![8, 0, 1, 0, 0, 0, 0, 0xce], 501), (header, 504)] {
+    for (frame, code) in [
+        (vec![8, 0, 1, 0, 0, 0, 0, 0xce], 501),
+        (header, 504),
+        (vec![8, 0, 0, 0, 0, 0, 1, 42, 0xce], 501),
+        (
+            vec![
+                2, 0, 1, 0, 0, 0, 16, 0, 60, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 128, 1, 1, b'x', 0xce,
+            ],
+            505,
+        ),
+        (
+            vec![
+                2, 0, 1, 0, 0, 0, 14, 0, 60, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xce,
+            ],
+            505,
+        ),
+    ] {
         for opened in [false, true] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -1242,6 +1258,13 @@ async fn parsed_rejections_answer_only_after_open_is_written() {
             let (result, ()) =
                 ends(async { tokio::join!(connect(address, "?frame_max=4096"), peer) }).await;
             let error = result.unwrap_err();
+            if !opened && (code == 505 || frame[0] == 8 && frame[6] != 0) {
+                assert!(
+                    matches!(error.kind(), ErrorKind::ParsingError(_)),
+                    "{error:?}"
+                );
+                continue;
+            }
             assert!(
                 matches!(error.kind(), ErrorKind::ProtocolViolation(e) if e.get_id() == code),
                 "{error:?}"
