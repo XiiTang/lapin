@@ -280,6 +280,9 @@ struct StartStream {
 }
 impl StartStream {
     fn new() -> Self {
+        Self::offer("EXTERNAL", "en_US")
+    }
+    fn offer(mechanisms: &str, locales: &str) -> Self {
         use amq_protocol::{
             frame::{AMQPFrame, gen_frame},
             protocol::{AMQPClass, connection},
@@ -289,8 +292,8 @@ impl StartStream {
             AMQPClass::Connection(connection::AMQPMethod::Start(connection::Start {
                 version_major: 0,
                 version_minor: 9,
-                mechanisms: "EXTERNAL".into(),
-                locales: "en_US".into(),
+                mechanisms: mechanisms.into(),
+                locales: locales.into(),
                 ..Default::default()
             })),
         );
@@ -439,20 +442,31 @@ async fn authentication_failure_resolves_waiter_without_waiting_for_server() {
         .unwrap();
 }
 
-/// A PLAIN provider the server's Start (offering only EXTERNAL) does not
-/// support: it is never asked.
+/// A Start mismatch must be settled before asking for a PLAIN response.
 struct UnofferedAuth;
 impl AuthProvider for UnofferedAuth {
     fn mechanism(&self) -> lapin::types::ShortString {
         "PLAIN".into()
     }
     fn auth_starter(&self) -> Result<lapin::types::LongString, String> {
-        panic!("an unoffered mechanism must not be started")
+        panic!("an incompatible offer must not start authentication")
     }
 }
 #[tokio::test]
 async fn an_unoffered_mechanism_fails_the_handshake_before_start_ok() {
-    let stream = StartStream::new();
+    refused_offer("EXTERNAL", "en_US", true).await;
+}
+
+#[tokio::test]
+async fn start_requires_space_delimited_mechanism_and_locale_before_authentication() {
+    refused_offer("EXTERNAL\tPLAIN", "en_US", true).await;
+    refused_offer("EXTERNAL\u{a0}PLAIN", "en_US", true).await;
+    refused_offer("EXTERNAL  PLAIN", "fr_FR", false).await;
+    refused_offer("PLAIN", "fr_FR\ten_US", false).await;
+}
+
+async fn refused_offer(mechanisms: &str, locales: &str, missing_mechanism: bool) {
+    let stream = StartStream::offer(mechanisms, locales);
     let written = stream.written.clone();
     let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
@@ -465,17 +479,33 @@ async fn an_unoffered_mechanism_fails_the_handshake_before_start_ok() {
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(
-        error,
-        lapin::Error::from(lapin::ErrorKind::UnsupportedMechanism {
-            mechanism: "PLAIN".into(),
-            offered: "EXTERNAL".into(),
-        })
-    );
-    assert_eq!(
-        error.to_string(),
-        "the server does not offer SASL mechanism PLAIN"
-    );
+    let offered = Arc::new(lapin::protocol::connection::Start {
+        version_major: 0,
+        version_minor: 9,
+        mechanisms: mechanisms.into(),
+        locales: locales.into(),
+        ..Default::default()
+    });
+    let (kind, message) = if missing_mechanism {
+        (
+            lapin::ErrorKind::UnsupportedMechanism {
+                mechanism: "PLAIN".into(),
+                offered,
+            },
+            "the server does not offer SASL mechanism PLAIN",
+        )
+    } else {
+        (
+            lapin::ErrorKind::UnsupportedLocale {
+                locale: "en_US".into(),
+                offered,
+            },
+            "the server does not offer locale en_US",
+        )
+    };
+    assert_eq!(error, lapin::Error::from(kind));
+    assert_eq!(error.to_string(), message);
+    assert!(!error.can_be_recovered());
     owner.stop();
     until(|| owner.is_finished()).await;
     let _ = tokio::task::spawn_blocking(move || owner.join())

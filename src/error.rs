@@ -2,7 +2,7 @@ use crate::{
     ChannelState, ConnectionState,
     notifier::Notifier,
     protocol::AMQPError,
-    types::{ChannelId, LongString, ShortString},
+    types::{ChannelId, ShortString},
 };
 use amq_protocol::{
     frame::{GenError, ParserError, ProtocolVersion},
@@ -163,8 +163,15 @@ pub enum ErrorKind {
     UnsupportedMechanism {
         /// The mechanism the authentication provider uses.
         mechanism: ShortString,
-        /// The `mechanisms` field of the server's Connection.Start, as received.
-        offered: LongString,
+        /// The server's offer before any authentication response.
+        offered: Arc<crate::protocol::connection::Start>,
+    },
+    /// The selected locale was absent. No authentication response was sent.
+    UnsupportedLocale {
+        /// The locale configured for Start-Ok.
+        locale: ShortString,
+        /// The server's offer before any authentication response.
+        offered: Arc<crate::protocol::connection::Start>,
     },
 
     /// An operation was attempted on a channel number that does not exist.
@@ -388,7 +395,7 @@ impl Error {
         match self.kind() {
             ErrorKind::ChannelsLimitReached => false,
             ErrorKind::InvalidProtocolVersion(_) => false,
-            ErrorKind::UnsupportedMechanism { .. } => false,
+            ErrorKind::UnsupportedMechanism { .. } | ErrorKind::UnsupportedLocale { .. } => false,
 
             ErrorKind::InvalidChannel(_) => true,
             ErrorKind::InvalidChannelState(..) => true,
@@ -434,6 +441,9 @@ impl fmt::Display for Error {
                 write!(f, "the server does not offer SASL mechanism {mechanism}")
             }
 
+            ErrorKind::UnsupportedLocale { locale, .. } => {
+                write!(f, "the server does not offer locale {locale}")
+            }
             ErrorKind::InvalidChannel(channel) => write!(f, "invalid channel: {channel}"),
             ErrorKind::InvalidChannelState(state, context) => {
                 write!(f, "invalid channel state: {state:?} ({context})")
@@ -539,6 +549,17 @@ impl PartialEq for Error {
                     offered: right_offered,
                 },
             ) => left_mechanism == right_mechanism && left_offered == right_offered,
+
+            (
+                UnsupportedLocale {
+                    locale: left,
+                    offered: left_offer,
+                },
+                UnsupportedLocale {
+                    locale: right,
+                    offered: right_offer,
+                },
+            ) => left == right && left_offer == right_offer,
 
             (InvalidChannel(left_inner), InvalidChannel(right_inner)) => left_inner == right_inner,
             (

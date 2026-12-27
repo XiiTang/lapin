@@ -1229,24 +1229,26 @@ impl Channel {
                 let mechanism = auth_provider.mechanism();
                 let locale = configuration.amqp_locale.clone();
 
-                // Boundless: an unoffered mechanism fails the handshake, through
-                // the provider-failure exit below, before anything is sent.
-                let offered = method
-                    .mechanisms
-                    .to_string()
-                    .split_whitespace()
-                    .any(|m| m == mechanism.as_str());
-                if !offered {
-                    error!(%mechanism, "unsupported mechanism");
-                }
-                if !method
-                    .locales
-                    .to_string()
-                    .split_whitespace()
-                    .any(|l| l == locale.as_str())
-                {
-                    error!(%locale, "unsupported locale");
-                }
+                // Connection.Start separates tokens with SP. Do not invent
+                // boundaries by decoding the offer or splitting on whitespace.
+                let offers = |list: &LongString, selected: &ShortString| {
+                    list.as_bytes()
+                        .split(|&byte| byte == b' ')
+                        .any(|token| !token.is_empty() && token == selected.as_bytes())
+                };
+                let unoffered = if !offers(&method.mechanisms, &mechanism) {
+                    Some(ErrorKind::UnsupportedMechanism {
+                        mechanism: mechanism.clone(),
+                        offered: Arc::new(method),
+                    })
+                } else if !offers(&method.locales, &locale) {
+                    Some(ErrorKind::UnsupportedLocale {
+                        locale: locale.clone(),
+                        offered: Arc::new(method),
+                    })
+                } else {
+                    None
+                };
 
                 if !configuration.amqp_client_properties.contains_key("product")
                     || !configuration.amqp_client_properties.contains_key("version")
@@ -1286,10 +1288,6 @@ impl Channel {
                     resolver: Some(resolver.clone()),
                     status: self.connection_status.clone(),
                 };
-                let unoffered = (!offered).then(|| ErrorKind::UnsupportedMechanism {
-                    mechanism: mechanism.clone(),
-                    offered: method.mechanisms.clone(),
-                });
                 self.internal_rpc.spawn(async move {
                     if let Some(unoffered) = unoffered {
                         return guard.finish(Err(unoffered.into()));

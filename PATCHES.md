@@ -1356,7 +1356,7 @@ the machine's sccache rejects an explicitly set CARGO_INCREMENTAL=1. Retrying
 with it unset, as the build guidance permits, produced the passing results above.
 The Boundless pin update remains deferred until W17 lands.
 
-## Refuse a SASL mechanism the server does not offer (Boundless #461)
+## Refuse an unoffered mechanism or locale (Boundless #461 and #2515)
 
 Connection.Start lists the SASL mechanisms the server accepts. lapin compared
 the provider's mechanism with that list and only logged a mismatch
@@ -1364,21 +1364,33 @@ the provider's mechanism with that list and only logged a mismatch
 server then closed the connection, and the caller saw a bare I/O abort with
 nothing saying which capability was missing.
 
-The patch keeps upstream's comparison unchanged: a whitespace split with an
-exact match, in `Channel::on_connection_start_received`. Only the outcome
-changes. On a mismatch, the spawned authentication task returns
-`ErrorKind::UnsupportedMechanism { mechanism, offered }` through
-`AuthenticationGuard::finish` before it asks the provider. This is the same
-exit as a provider's `AuthProviderError`. No Start-Ok is sent, and the
-connection ends as it does on a provider refusal. `offered` is the Start's
-`mechanisms` field as received. `Display` names only the configured mechanism,
-because peer text stays out of `Display`. The variant is not recoverable, and
-`PartialEq` compares both fields.
+The original #461 patch rejected a missing mechanism but inherited
+upstream's whitespace split and log-only locale check. Upstream 4.13.1
+(b26ca483) still logs and continues on both mismatches.
+[PR 504](https://github.com/amqp-rs/lapin/pull/504) leaves both the split
+and locale handling unchanged. No separate upstream report for #2515 by
+owner decision. Recheck at each upgrade and retire this patch when
+upstream checks both selections before authentication and exposes the
+refused offer.
 
-What upstream and mature clients do at this point:
-- **Upstream:** lapin v4.11.0 (the base) and upstream `main` at v4.12.3
-  (`src/channel.rs:800-807`) still log only. No upstream issue or PR covers
-  this.
+Connection.Start lists are delimited by spaces. Compare tokens as bytes
+in `Channel::on_connection_start_received`. Otherwise a tab can manufacture
+an offer and a locale mismatch can send credentials before the broker
+refuses Start-Ok. The authentication task returns UnsupportedMechanism
+first, otherwise UnsupportedLocale, through AuthenticationGuard::finish
+before asking the provider. This keeps the provider error, cancellation,
+timeout and shutdown paths. Both refusals are terminal with no retry.
+Display names only the configured selection. Equality includes the
+selection and the received Start. Share that Start so Boundless's
+amqp091::Native::lapin can attach its fields to peer_capability_missing
+without copying the field table on each error clone.
+
+`start_requires_space_delimited_mechanism_and_locale_before_authentication`
+in supplied_driver covers tabs, a nonbreaking space, repeated spaces and
+a missing locale. A provider that panics on use, the typed failure and an
+eight-byte wire total distinguish refusal before authentication from a
+later broker rejection.
+
 - **Mature clients:** all refuse before Start-Ok.
   - amqp091-go `openStart` returns `ErrSASL`.
   - rabbitmq-java-client `AMQConnection.start` and rabbitmq-dotnet-client
