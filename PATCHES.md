@@ -2414,3 +2414,9 @@ Only from_connector_completion is needed for the production handshake.
 Drop the unused future wrapper. The supplied stream constructors still
 drive Server executor and handshake tests as well as supplied_driver and
 connection_close. Review those uses together when changing authentication.
+
+For a misrouted Close, pass the route to the observer before selecting
+the terminal error. Its one shared projection can retain both the original
+Close and the wire route. Existing observers keep their rejection callback.
+Covered by connection_close_context_precedes_rejection_effects in the fork
+and Server. Part of the same fork integration and retirement condition.

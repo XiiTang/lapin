@@ -601,7 +601,13 @@ async fn close_during_async_authentication_retains_peer_facts() {
                     "route={route}, eof={eof_after_start}, driver={driver:?}"
                 );
             } else {
-                assert!(matches!(driver.kind(), lapin::ErrorKind::InvalidChannel(7)));
+                if route == 1 {
+                    assert!(
+                        matches!(driver.kind(), lapin::ErrorKind::ProtocolViolation(e) if e.get_id() == 503)
+                    );
+                } else {
+                    assert!(matches!(driver.kind(), lapin::ErrorKind::InvalidChannel(7)));
+                }
             }
             assert_eq!(
                 (handshake.remote_close(), driver.remote_close()),

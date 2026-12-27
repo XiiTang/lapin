@@ -159,6 +159,12 @@ impl Channels {
             AMQPClass::Channel(channel::AMQPMethod::FlowOk(flow)) => Some(flow.active),
             _ => None,
         };
+        let route = crate::RejectedFrame::Method {
+            channel: id,
+            class_id,
+            method_id,
+            active,
+        };
         let close = match method {
             AMQPClass::Connection(connection::AMQPMethod::Close(close)) => {
                 Some(RemoteClose::Connection(close))
@@ -173,7 +179,7 @@ impl Channels {
                 let context = if wrong_channel {
                     self.configuration
                         .connection_close_observer()
-                        .and_then(|observer| observer.received(&close, false))
+                        .and_then(|observer| observer.rejected_route(&close, &route))
                 } else {
                     None
                 };
@@ -189,18 +195,17 @@ impl Channels {
             };
             let error = AMQPError::new(
                 kind.into(),
-                format!("method {class_id}.{method_id} received on channel {id}").into(),
+                if id == 0 {
+                    "channel method received on channel 0".into()
+                } else {
+                    format!("connection frame received on channel {id}").into()
+                },
             );
             return self.channel0.reject_frame_error(
                 0,
                 Error::from(ErrorKind::ProtocolViolation(error))
                     .with_remote_close(close)
-                    .with_rejected_frame(crate::RejectedFrame::Method {
-                        channel: id,
-                        class_id,
-                        method_id,
-                        active,
-                    }),
+                    .with_rejected_frame(route),
                 class_id,
                 method_id,
             );

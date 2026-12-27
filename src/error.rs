@@ -120,6 +120,15 @@ pub trait RemoteCloseObserver: Send + Sync + 'static {
         accepted: bool,
     ) -> Option<Box<dyn error::Error + Send + Sync>>;
 
+    /// A Close rejected at routing has both its own fields and a bad envelope.
+    fn rejected_route(
+        &self,
+        close: &RemoteClose,
+        _route: &RejectedFrame,
+    ) -> Option<Box<dyn error::Error + Send + Sync>> {
+        self.received(close, false)
+    }
+
     /// An accepted channel Close can also answer one exact, written request.
     /// The identity exists only while the native method reply is still expected.
     fn received_with_dispatch(
