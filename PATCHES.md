@@ -700,7 +700,7 @@ the same template as their unchanged lazy async entry points, including
 completion hands over its `PublisherConfirm`; `PublisherConfirm::into_completion`
 then transfers the broker-confirm receiver. The legacy explicit
 `wait_for_confirms` drain retains its upstream returned-message API. Connection RPCs,
-supplied-stream/connector handshakes and Acker RPCs expose the same typed native
+supplied connector handshakes and Acker RPCs expose the same typed native
 receiver through their `*_completion` entry points. Pre-admission errors are
 returned directly; the sink owns only an admitted operation's untaken result.
 Internal RPC forwards its native receiver directly to the caller's resolver,
@@ -2411,10 +2411,18 @@ errors. No upstream report by owner decision.
 
 ## Supplied entry points (Boundless #3665)
 
-Only from_connector_completion is needed for the production handshake.
-Drop the unused future wrapper. The supplied stream constructors still
-drive Server executor and handshake tests as well as supplied_driver and
-connection_close. Review those uses together when changing authentication.
+Boundless and its executor and handshake tests use
+`from_connector_completion`. Remove both supplied stream constructors,
+their private setup and the connector future wrapper. The tests in
+`supplied_driver` and `connection_close` now provide single-use connectors
+with the default zero retries. Completion admission is eager. Test stop
+during a pending connect before any write, alongside the immediate stop
+and blocked header cases. The connector supports declared recovery, so
+the old stream-only ban on recovery is gone. Check the actual connector
+restrictions on implicit authentication and token refresh before I/O.
+The oversize close fixture uses the connector setup before handshake
+admission to retain its parser counters. This retires fork-only entries
+without changing upstream paths.
 
 For a misrouted Close, pass the route to the observer before selecting
 the terminal error. Its one shared projection can retain both the original

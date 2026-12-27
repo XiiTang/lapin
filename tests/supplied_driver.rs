@@ -1,4 +1,5 @@
 #![cfg(feature = "tokio")]
+mod support;
 use async_rs::Runtime;
 use futures_io::{AsyncRead, AsyncWrite};
 use lapin::{Connection, ConnectionProperties, auth::AuthProvider};
@@ -80,10 +81,10 @@ fn probe(mode: Mode) -> (Probe, Arc<AtomicBool>, Arc<AtomicUsize>) {
 #[tokio::test]
 async fn abandoned_native_handshake_completes_to_its_owner_on_stop() {
     let (stream, dropped, writes) = probe(Mode::Write);
-    let (owner, handshake) = Connection::from_stream_completion(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(External),
     )
     .unwrap();
@@ -106,10 +107,10 @@ async fn abandoned_native_handshake_completes_to_its_owner_on_stop() {
 #[tokio::test]
 async fn immediate_stop_aborts_the_handshake_once_and_releases_the_transport() {
     let (stream, dropped, _) = probe(Mode::Write);
-    let (owner, handshake) = Connection::from_stream_completion(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(External),
     )
     .unwrap();
@@ -140,15 +141,23 @@ async fn until(mut check: impl FnMut() -> bool) {
 }
 
 #[tokio::test]
-async fn stopped_before_handshake_poll_releases_transport() {
+async fn stopped_during_connect_releases_transport() {
     let (stream, dropped, writes) = probe(Mode::Pending);
-    let (owner, handshake) = Connection::from_stream(
+    let entered = Arc::new(AtomicBool::new(false));
+    let connecting = entered.clone();
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        async move |_, _| {
+            // Admission is eager. Stop before this transport reaches the writer.
+            let _held = &stream;
+            connecting.store(true, Ordering::SeqCst);
+            std::future::pending::<lapin::Result<Probe>>().await
+        },
         ConnectionProperties::default().with_auth_provider(External),
     )
     .unwrap();
+    until(|| entered.load(Ordering::SeqCst)).await;
     owner.stop();
     drop(handshake);
     until(|| owner.is_finished()).await;
@@ -163,10 +172,10 @@ async fn stopped_before_handshake_poll_releases_transport() {
 #[tokio::test]
 async fn blocked_header_write_can_be_canceled_and_joined() {
     let (stream, dropped, writes) = probe(Mode::Pending);
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(External),
     )
     .unwrap();
@@ -191,10 +200,10 @@ async fn blocked_header_write_can_be_canceled_and_joined() {
 #[tokio::test]
 async fn dropping_owner_stops_pending_server_reply() {
     let (stream, dropped, writes) = probe(Mode::Write);
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(External),
     )
     .unwrap();
@@ -214,10 +223,10 @@ async fn dropping_owner_stops_pending_server_reply() {
 #[tokio::test]
 async fn eof_does_not_retry_supplied_transport() {
     let (stream, dropped, _) = probe(Mode::Eof);
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(External),
     )
     .unwrap();
@@ -235,19 +244,23 @@ async fn eof_does_not_retry_supplied_transport() {
 }
 
 #[tokio::test]
-async fn rejects_implicit_authentication_and_recovery_before_io() {
+async fn rejects_implicit_authentication_and_refresh_before_io() {
+    struct Expiring;
+    impl AuthProvider for Expiring {
+        fn valid_for(&self) -> Option<Duration> {
+            Some(Duration::from_secs(60))
+        }
+    }
     for options in [
         ConnectionProperties::default(),
-        ConnectionProperties::default()
-            .with_auth_provider(External)
-            .enable_auto_recover(),
+        ConnectionProperties::default().with_auth_provider(Expiring),
     ] {
         let (stream, dropped, writes) = probe(Mode::Write);
         assert!(
-            Connection::from_stream(
+            Connection::from_connector_completion(
                 "amqp://invalid.invalid/%2f".parse().unwrap(),
                 Runtime::tokio_current(),
-                stream,
+                support::once(stream),
                 options
             )
             .is_err()
@@ -370,10 +383,10 @@ async fn canceled_async_authentication_rejects_handshake_and_drains_resources() 
         entered: entered.clone(),
         dropped: dropped.clone(),
     });
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        StartStream::new(),
+        support::once(StartStream::new()),
         options,
     )
     .unwrap();
@@ -402,10 +415,10 @@ impl AuthProvider for FailedAuth {
 }
 #[tokio::test]
 async fn authentication_failure_resolves_waiter_without_waiting_for_server() {
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        StartStream::new(),
+        support::once(StartStream::new()),
         ConnectionProperties::default().with_auth_provider(FailedAuth),
     )
     .unwrap();
@@ -441,10 +454,10 @@ impl AuthProvider for UnofferedAuth {
 async fn an_unoffered_mechanism_fails_the_handshake_before_start_ok() {
     let stream = StartStream::new();
     let written = stream.written.clone();
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(UnofferedAuth),
     )
     .unwrap();
@@ -478,10 +491,10 @@ async fn eof_during_authentication_ends_handshake_without_explicit_stop() {
     let dropped = Arc::new(AtomicBool::new(false));
     let mut stream = StartStream::new();
     stream.eof_after_start = true;
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         "amqp://invalid.invalid/%2f".parse().unwrap(),
         Runtime::tokio_current(),
-        stream,
+        support::once(stream),
         ConnectionProperties::default().with_auth_provider(PendingAuth { entered, dropped }),
     )
     .unwrap();
@@ -568,10 +581,10 @@ async fn close_during_async_authentication_retains_peer_facts() {
             let mut bytes = gen_frame(&frame)(Vec::new().into()).unwrap().into_inner().0;
             bytes[1..3].copy_from_slice(&u16::to_be_bytes(id));
             stream.bytes.get_mut().extend(bytes);
-            let (owner, handshake) = Connection::from_stream(
+            let (owner, handshake) = Connection::from_connector_completion(
                 "amqp://invalid.invalid/%2f".parse().unwrap(),
                 Runtime::tokio_current(),
-                stream,
+                support::once(stream),
                 properties,
             )
             .unwrap();

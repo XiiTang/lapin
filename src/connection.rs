@@ -59,7 +59,7 @@ impl ConnectorControl {
         }
     }
 }
-/// Owner of the physical driver created by `Connection::from_stream`.
+/// Owner of the physical driver created by `Connection::from_connector_completion`.
 /// Stop and join it before dropping the supplied async task scope. Dropping
 /// this owner requests an immediate stop; it never emits AMQP cleanup commands.
 pub struct ConnectionDriver(ConnectorControl);
@@ -461,78 +461,6 @@ impl Connection {
         internal_rpc.start(channels);
         conn.io_loop.register(io_loop.start()?);
         Ok((conn, channel0, control))
-    }
-
-    /// Use exactly one caller-owned stream and an explicit authentication provider.
-    /// The returned owner exists before negotiation is polled, so failed or
-    /// canceled handshakes can be stopped and joined as well. The supplied
-    /// runtime owns all async tasks. No DNS, TLS, reconnection, implicit
-    /// connection close or token refresh is selected by this entry point.
-    pub fn from_stream<
-        RK: RuntimeKit + Clone + Send + 'static,
-        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
-    >(
-        uri: AMQPUri,
-        runtime: Runtime<RK>,
-        stream: S,
-        options: ConnectionProperties,
-    ) -> Result<(ConnectionDriver, impl Future<Output = Result<Self>> + Send)> {
-        let (owner, conn, channel0) = Self::from_stream_parts(uri, runtime, stream, options)?;
-        Ok((owner, conn.start(channel0)))
-    }
-
-    /// Admit a supplied handshake and expose its native completion receiver.
-    pub fn from_stream_completion<
-        RK: RuntimeKit + Clone + Send + 'static,
-        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
-    >(
-        uri: AMQPUri,
-        runtime: Runtime<RK>,
-        stream: S,
-        options: ConnectionProperties,
-    ) -> Result<(ConnectionDriver, crate::Completion<Self>)> {
-        let (owner, conn, channel0) = Self::from_stream_parts(uri, runtime, stream, options)?;
-        Ok((owner, conn.start_completion(channel0)?))
-    }
-
-    fn from_stream_parts<
-        RK: RuntimeKit + Clone + Send + 'static,
-        S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
-    >(
-        uri: AMQPUri,
-        runtime: Runtime<RK>,
-        stream: S,
-        mut options: ConnectionProperties,
-    ) -> Result<(ConnectionDriver, Self, Channel)> {
-        if options.auto_recover
-            || options
-                .auth_provider
-                .as_ref()
-                .is_none_or(|provider| provider.valid_for().is_some())
-        {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,"supplied AMQP transport requires explicit authentication without automatic recovery or refresh").into());
-        }
-        options.backoff = backon::ExponentialBuilder::default().with_max_times(0);
-        let stream = std::sync::Mutex::new(Some(stream));
-        let connect = async move |_: AMQPUri, _: Runtime<RK>| {
-            stream
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-                .ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::NotConnected,
-                        "supplied AMQP transport was already consumed",
-                    )
-                    .into()
-                })
-        };
-        let (conn, channel0, control) = Self::connector_parts(uri, runtime, connect, options)?;
-        conn.closer.noop();
-        conn.internal_rpc
-            .explicit_close
-            .store(true, std::sync::atomic::Ordering::Release);
-        Ok((ConnectionDriver(control), conn, channel0))
     }
 
     /// Start a caller-owned connector under declared retry and recovery policy.

@@ -1,4 +1,5 @@
 #![cfg(feature = "tokio")]
+mod support;
 use amq_protocol::{
     frame::{AMQPContentHeader, AMQPFrame, gen_frame, parse_frame},
     protocol::{AMQPClass, channel, connection, queue},
@@ -320,13 +321,13 @@ async fn handshake_close_is_written_before_its_error_releases_the_owner() {
         ));
     });
     let stream = ends(smol::net::TcpStream::connect(address)).await.unwrap();
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         format!("amqp://{address}/%2f").parse().unwrap(),
         Runtime::tokio_current(),
-        GatedStream {
+        support::once(GatedStream {
             stream,
             gate: gate.clone(),
-        },
+        }),
         ConnectionProperties::default().with_auth_provider(Plain),
     )
     .unwrap();
@@ -515,13 +516,13 @@ async fn close_during_auth(arm: AuthArm, fail: bool) {
         ));
     });
     let stream = ends(smol::net::TcpStream::connect(address)).await.unwrap();
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         format!("amqp://{address}/%2f").parse().unwrap(),
         Runtime::tokio_current(),
-        GatedStream {
+        support::once(GatedStream {
             stream,
             gate: gate.clone(),
-        },
+        }),
         ConnectionProperties::default().with_auth_provider(HeldProvider(auth.clone())),
     )
     .unwrap();
@@ -769,13 +770,13 @@ async fn rejected_connection_close(partial_get: bool, blocked: bool, action: Rej
         assert_eq!((close.class_id, close.method_id), (10, 50));
     });
     let stream = ends(smol::net::TcpStream::connect(address)).await.unwrap();
-    let (owner, handshake) = Connection::from_stream(
+    let (owner, handshake) = Connection::from_connector_completion(
         format!("amqp://{address}/%2f").parse().unwrap(),
         Runtime::tokio_current(),
-        GatedStream {
+        support::once(GatedStream {
             stream,
             gate: gate.clone(),
-        },
+        }),
         ConnectionProperties::default().with_auth_provider(Plain),
     )
     .unwrap();
@@ -994,10 +995,10 @@ async fn other_rejected_frames_write_the_requested_close_before_the_original_end
             );
         });
         let stream = ends(smol::net::TcpStream::connect(address)).await.unwrap();
-        let (owner, handshake) = Connection::from_stream(
+        let (owner, handshake) = Connection::from_connector_completion(
             format!("amqp://{address}/%2f").parse().unwrap(),
             Runtime::tokio_current(),
-            stream,
+            support::once(stream),
             ConnectionProperties::default().with_auth_provider(Plain),
         )
         .unwrap();
@@ -1057,13 +1058,13 @@ async fn a_rejected_handshake_frame_keeps_its_verdict_through_a_failed_close_wri
             stream.read_to_end(&mut drained).await.unwrap();
         });
         let stream = ends(smol::net::TcpStream::connect(address)).await.unwrap();
-        let (owner, handshake) = Connection::from_stream(
+        let (owner, handshake) = Connection::from_connector_completion(
             format!("amqp://{address}/%2f").parse().unwrap(),
             Runtime::tokio_current(),
-            GatedStream {
+            support::once(GatedStream {
                 stream,
                 gate: gate.clone(),
-            },
+            }),
             ConnectionProperties::default().with_auth_provider(Plain),
         )
         .unwrap();

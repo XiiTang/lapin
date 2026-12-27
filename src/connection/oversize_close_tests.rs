@@ -258,12 +258,13 @@ struct Client {
 impl Client {
     fn new() -> Self {
         let peer = Peer::default();
-        let (driver, conn, channel0) = Connection::from_stream_parts(
+        let stream = std::sync::Mutex::new(Some(Scripted(peer.clone())));
+        let (driver, conn, channel0) = Connection::from_connector_parts(
             format!("amqp://127.0.0.1/%2f?frame_max={CEILING}")
                 .parse()
                 .unwrap(),
             Runtime::tokio_current(),
-            Scripted(peer.clone()),
+            async move |_, _| Ok(stream.lock().unwrap().take().expect("unexpected redial")),
             ConnectionProperties::default().with_auth_provider(Plain),
         )
         .unwrap();
