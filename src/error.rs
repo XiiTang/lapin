@@ -24,9 +24,48 @@ pub struct Error {
     kind: ErrorKind,
     driver_stop: bool,
     unexpected_method: bool,
-    rejected_tune: Option<crate::protocol::connection::Tune>,
+    rejected: Option<Arc<RejectedFrame>>,
     notifier: Option<Notifier>,
     remote_close: Option<Arc<ReceivedClose>>,
+}
+
+/// Fixed, non-secret facts of a frame rejected at negotiation, decoding or routing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RejectedFrame {
+    /// An impossible offer before Open.
+    Tune(crate::protocol::connection::Tune),
+    /// The method envelope and, for Flow, the requested state.
+    Method {
+        /// Channel number from the frame envelope.
+        channel: u16,
+        /// Received class number.
+        class_id: u16,
+        /// Received method number.
+        method_id: u16,
+        /// Flow state if applicable.
+        active: Option<bool>,
+    },
+    /// The fixed prefix of an undecodable content header (at most 14 bytes).
+    Header {
+        /// Channel number from the frame envelope.
+        channel: u16,
+        /// Payload length in bytes.
+        size: u32,
+        /// The bytes up through the first property flag word.
+        prefix: Vec<u8>,
+    },
+    /// Content carried on channel zero.
+    Body {
+        /// Payload length in bytes.
+        size: usize,
+    },
+    /// A heartbeat on another channel or with a payload.
+    Heartbeat {
+        /// Channel number from the frame envelope.
+        channel: u16,
+        /// Payload length in bytes.
+        size: u32,
+    },
 }
 
 /// The complete Close method received from the peer.
@@ -181,15 +220,20 @@ pub enum ErrorKind {
 
 impl Error {
     pub(crate) fn invalid_tune(offer: crate::protocol::connection::Tune) -> Self {
-        Self {
-            rejected_tune: Some(offer),
-            ..Self::unexpected_method("Connection.Tune frame-max below the protocol minimum")
-        }
+        Self::unexpected_method("Connection.Tune frame-max below the protocol minimum")
+            .with_rejected_frame(RejectedFrame::Tune(offer))
     }
 
-    /// The Tune offer refused before TuneOk.
-    pub fn rejected_tune(&self) -> Option<&crate::protocol::connection::Tune> {
-        self.rejected_tune.as_ref()
+    pub(crate) fn with_rejected_frame(mut self, frame: RejectedFrame) -> Self {
+        self.unexpected_method =
+            matches!(frame, RejectedFrame::Method { .. } | RejectedFrame::Tune(_));
+        self.rejected = Some(Arc::new(frame));
+        self
+    }
+
+    /// The peer facts captured before rejection, including a refused Tune.
+    pub fn rejected_frame(&self) -> Option<&RejectedFrame> {
+        self.rejected.as_deref()
     }
 
     pub(crate) fn unexpected_method(message: &'static str) -> Self {
@@ -456,7 +500,7 @@ impl From<ErrorKind> for Error {
             remote_close: None,
             driver_stop: false,
             unexpected_method: false,
-            rejected_tune: None,
+            rejected: None,
         }
     }
 }

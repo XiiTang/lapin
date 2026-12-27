@@ -1278,6 +1278,11 @@ async fn parsed_rejections_answer_only_after_open_is_written() {
             let (result, ()) =
                 ends(async { tokio::join!(connect(address, "?frame_max=4096"), peer) }).await;
             let error = result.unwrap_err();
+            if opened && code == 505 {
+                assert!(
+                    matches!(error.rejected_frame(), Some(crate::RejectedFrame::Header {channel:1, prefix, ..}) if prefix == &frame[7..21])
+                );
+            }
             if !opened && (code == 505 || frame[0] == 8 && frame[6] != 0) {
                 assert!(
                     matches!(error.kind(), ErrorKind::ParsingError(_)),
@@ -1346,6 +1351,17 @@ async fn wrong_method_routes_and_control_body_are_connection_exceptions() {
             let _channel = connection.create_channel().await.unwrap();
             go.send(()).unwrap();
             until(|| connection.status().errored()).await;
+            let error = connection.status().error().unwrap();
+            if expected.1 == 0 {
+                assert!(matches!(
+                    error.rejected_frame(),
+                    Some(crate::RejectedFrame::Body { size: 1 })
+                ));
+            } else {
+                assert!(
+                    matches!(error.rejected_frame(),Some(crate::RejectedFrame::Method{channel,class_id,method_id,active}) if (*channel,*class_id,*method_id,*active)==(id,expected.1,expected.2,(id==0).then_some(false)))
+                );
+            }
         };
         ends(async { tokio::join!(peer, client) }).await;
     }
@@ -1460,6 +1476,9 @@ async fn subminimum_tune_stops_before_tune_ok() {
         };
         let (result, ()) =
             ends(async { tokio::join!(connect(address, "?frame_max=8192"), peer) }).await;
-        assert_eq!(result.unwrap_err().rejected_tune(), Some(&offer));
+        assert_eq!(
+            result.unwrap_err().rejected_frame(),
+            Some(&crate::RejectedFrame::Tune(offer))
+        );
     }
 }

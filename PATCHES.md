@@ -2397,3 +2397,13 @@ Valid offers, including zero, keep the existing completion path. Covered by
 subminimum_tune_stops_before_tune_ok and the negotiation tests. Inherited,
 unreported by owner decision. Recheck each release for equivalent validation
 and preservation of the rejected offer.
+
+## Preserve rejected frame facts
+
+The refusal patches above attach the rejected Tune, wrong method route,
+heartbeat or body envelope, or fixed malformed header prefix to the same
+error that ends the operation. Boundless uses these in its peer responses.
+Never copy an arbitrary payload or authentication method arguments.
+The negotiation, parsed refusal and wrong route tests above check the
+retained facts. This is fork integration. Retire with equivalent upstream
+errors. No upstream report by owner decision.

@@ -154,6 +154,11 @@ impl Channels {
         let class_id = method.get_amqp_class_id();
         let method_id = method.get_amqp_method_id();
         // Routing can reject a Close before a generated receiver is reached.
+        let active = match &method {
+            AMQPClass::Channel(channel::AMQPMethod::Flow(flow)) => Some(flow.active),
+            AMQPClass::Channel(channel::AMQPMethod::FlowOk(flow)) => Some(flow.active),
+            _ => None,
+        };
         let close = match method {
             AMQPClass::Connection(connection::AMQPMethod::Close(close)) => {
                 Some(RemoteClose::Connection(close))
@@ -188,7 +193,14 @@ impl Channels {
             );
             return self.channel0.reject_frame_error(
                 0,
-                Error::from(ErrorKind::ProtocolViolation(error)).with_remote_close(close),
+                Error::from(ErrorKind::ProtocolViolation(error))
+                    .with_remote_close(close)
+                    .with_rejected_frame(crate::RejectedFrame::Method {
+                        channel: id,
+                        class_id,
+                        method_id,
+                        active,
+                    }),
                 class_id,
                 method_id,
             );
@@ -425,7 +437,17 @@ impl Channels {
                     AMQPHardError::FRAMEERROR.into(),
                     format!("heartbeat frame received on channel {channel_id}").into(),
                 );
-                return self.channel0.report_protocol_violation(error, 0, 0);
+                return self.channel0.reject_frame_error(
+                    0,
+                    Error::from(ErrorKind::ProtocolViolation(error)).with_rejected_frame(
+                        crate::RejectedFrame::Heartbeat {
+                            channel: channel_id,
+                            size: 0,
+                        },
+                    ),
+                    0,
+                    0,
+                );
             }
             AMQPFrame::Header(channel_id, header) => {
                 if channel_id == 0 {
@@ -446,12 +468,21 @@ impl Channels {
                     )?;
                 }
             }
-            AMQPFrame::Body(0, _) => {
+            AMQPFrame::Body(0, payload) => {
                 let error = AMQPError::new(
                     AMQPHardError::CHANNELERROR.into(),
                     "body frame received on channel 0".into(),
                 );
-                return self.channel0.report_protocol_violation(error, 0, 0);
+                return self.channel0.reject_frame_error(
+                    0,
+                    Error::from(ErrorKind::ProtocolViolation(error)).with_rejected_frame(
+                        crate::RejectedFrame::Body {
+                            size: payload.len(),
+                        },
+                    ),
+                    0,
+                    0,
+                );
             }
             AMQPFrame::Body(channel_id, payload) => {
                 self.handle_body_frame(channel_id, payload)?;

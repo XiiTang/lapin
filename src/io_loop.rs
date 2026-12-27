@@ -989,7 +989,26 @@ impl<
         {
             return None;
         }
-        Some(ErrorKind::ProtocolViolation(AMQPError::new(kind.into(), message.into())).into())
+        let mut bytes = context.iter().copied();
+        let ty = bytes.next()?;
+        let channel = u16::from_be_bytes([bytes.next()?, bytes.next()?]);
+        let size = u32::try_from(size - 8).ok()?;
+        let facts = if ty == FRAME_HEADER {
+            crate::RejectedFrame::Header {
+                channel,
+                size,
+                prefix: bytes.skip(4).take(size.min(14) as usize).collect(),
+            }
+        } else {
+            crate::RejectedFrame::Heartbeat { channel, size }
+        };
+        Some(
+            Error::from(ErrorKind::ProtocolViolation(AMQPError::new(
+                kind.into(),
+                message.into(),
+            )))
+            .with_rejected_frame(facts),
+        )
     }
 
     fn parse(&mut self, connection_killswitch: &KillSwitch) -> Result<Option<AMQPFrame>> {
