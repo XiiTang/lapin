@@ -1364,6 +1364,10 @@ async fn paused_close(case: PausedClose) {
                 b"paused",
                 Default::default(),
                 move |result| {
+                    if case == PausedClose::Race {
+                        // This confirm fails in set_closing, before retire_paused.
+                        WAIT_FOR_CLOSE_OK.set(true);
+                    }
                     let _ = confirmed.send(result);
                 },
             )
@@ -1464,8 +1468,13 @@ async fn paused_close(case: PausedClose) {
     server.join().unwrap();
 }
 
-// Stop the publisher after confirm registration. On this current-thread
-// runtime the next single frame is CloseOk. Hold it until enqueue returns.
+// Only this connection's I/O thread is armed, even under parallel libtest.
+thread_local! {
+    static WAIT_FOR_CLOSE_OK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Stop the publisher after confirm registration. Hold the I/O thread at
+// CloseOk enqueue, after retirement, until the publisher returns.
 async fn race_close(
     channel: lapin::Channel,
     queued: std::sync::mpsc::Sender<()>,
@@ -1485,7 +1494,10 @@ async fn race_close(
         ) {
             event.record(
                 &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                    if field.name() == "message" && format!("{value:?}") == self.message {
+                    if field.name() == "message"
+                        && format!("{value:?}") == self.message
+                        && (self.message != "send_frame" || WAIT_FOR_CLOSE_OK.replace(false))
+                    {
                         self.signal.send(()).unwrap();
                         self.wait.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
                     }
@@ -1495,13 +1507,13 @@ async fn race_close(
     }
     let (resume, start) = std::sync::mpsc::channel();
     let (sent, done) = std::sync::mpsc::channel();
-    let _close = tracing_subscriber::registry()
-        .with(Gate {
-            message: "send_frame",
-            signal: resume,
-            wait: done.into(),
-        })
-        .set_default();
+    // Dispatch runs on lapin's dedicated thread, outside the test runtime.
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Gate {
+        message: "send_frame",
+        signal: resume,
+        wait: done.into(),
+    }))
+    .unwrap();
     tokio::task::spawn_blocking(move || {
         let _publish = tracing_subscriber::registry()
             .with(Gate {

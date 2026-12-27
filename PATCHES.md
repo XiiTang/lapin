@@ -2107,7 +2107,8 @@ the following paths without a resume.
 - `locally_closed_paused_channel_number_can_publish_again` reopens the
   only channel number and verifies the new body on the wire.
 - `paused_publish_racing_peer_close_cannot_precede_close_ok` resumes the
-  publisher after retirement and holds CloseOk until admission returns.
+  publisher after retirement and holds CloseOk on the I/O thread until
+  admission returns. The rejected confirm arms that thread alone.
 
 `frames::tests::paused_close_keeps_content_only_for_a_started_publish`
 checks the boundary between queued and started content.
