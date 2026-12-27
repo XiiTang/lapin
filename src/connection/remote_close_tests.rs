@@ -501,7 +501,11 @@ async fn close_routing_and_state_validation_keep_native_facts() {
                 .channels
                 .handle_frame(AMQPFrame::Method(id, method))
                 .unwrap_err();
-            if missing {
+            if missing && connection_scope {
+                assert!(
+                    matches!(direct.kind(), ErrorKind::ProtocolViolation(e) if e.get_id() == 503)
+                );
+            } else if missing {
                 assert!(matches!(direct.kind(), ErrorKind::InvalidChannel(7)));
             } else {
                 assert!(matches!(
@@ -841,8 +845,19 @@ impl Fixture {
 async fn control_channel_interleaving_stops_later_events() {
     let fixture = Fixture::new();
     let mut events = Box::pin(fixture.events.listener());
-    fixture.channels.handle_frame(returned(0)).unwrap();
-    let error = fixture.channels.handle_frame(returned(0)).unwrap_err();
+    // Seed partial content below routing, which rejects Basic.Return on zero.
+    let AMQPFrame::Method(_, method) = returned(0) else {
+        unreachable!()
+    };
+    fixture.channels.channel0().receive_method(method).unwrap();
+    let AMQPFrame::Method(_, method) = returned(0) else {
+        unreachable!()
+    };
+    let error = fixture
+        .channels
+        .channel0()
+        .receive_method(method)
+        .unwrap_err();
     assert!(!error.is_unexpected_method());
     fixture
         .channels
@@ -978,7 +993,11 @@ async fn channel_close_interrupting_partial_get_rejects_the_connection() {
 #[tokio::test]
 async fn connection_close_interrupting_control_content_is_rejected() {
     let fixture = Fixture::new();
-    fixture.channels.handle_frame(returned(0)).unwrap();
+    // Seed partial content below routing, which rejects Basic.Return on zero.
+    let AMQPFrame::Method(_, method) = returned(0) else {
+        unreachable!()
+    };
+    fixture.channels.channel0().receive_method(method).unwrap();
     let close = connection::Close {
         reply_code: 200,
         reply_text: "private peer text".into(),

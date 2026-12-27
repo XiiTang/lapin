@@ -147,40 +147,58 @@ impl Channels {
     }
 
     pub(crate) fn receive_method(&self, id: ChannelId, method: AMQPClass) -> Result<()> {
-        if let Some(channel) = self.get(id) {
-            channel.receive_method(method)
-        } else {
-            // Routing can reject a Close before a generated receiver is reached.
-            let close = match method {
-                AMQPClass::Connection(connection::AMQPMethod::Close(close)) => {
-                    Some(RemoteClose::Connection(close))
-                }
-                AMQPClass::Channel(channel::AMQPMethod::Close(close)) => {
-                    Some(RemoteClose::Channel(close))
-                }
-                _ => None,
-            };
-            Err(match close {
-                Some(close) => {
-                    let close = match self.connection_status.remote_close() {
-                        Some(existing) => existing,
-                        None => {
-                            let context = if matches!(&close, RemoteClose::Connection(_)) {
-                                self.configuration
-                                    .connection_close_observer()
-                                    .and_then(|observer| observer.received(&close, false))
-                            } else {
-                                None
-                            };
-                            Arc::new(ReceivedClose::new(close, context))
-                        }
-                    };
-                    let close = self.connection_status.set_remote_close(close);
-                    Error::from(ErrorKind::InvalidChannel(id)).with_remote_close(Some(close))
-                }
-                None => self.invalid_channel_error(id),
-            })
+        let wrong_channel = method.is_channel0_only() != (id == 0);
+        if !wrong_channel && let Some(channel) = self.get(id) {
+            return channel.receive_method(method);
         }
+        let class_id = method.get_amqp_class_id();
+        let method_id = method.get_amqp_method_id();
+        // Routing can reject a Close before a generated receiver is reached.
+        let close = match method {
+            AMQPClass::Connection(connection::AMQPMethod::Close(close)) => {
+                Some(RemoteClose::Connection(close))
+            }
+            AMQPClass::Channel(channel::AMQPMethod::Close(close)) => {
+                Some(RemoteClose::Channel(close))
+            }
+            _ => None,
+        };
+        let close = close.map(|close| {
+            let close = self.connection_status.remote_close().unwrap_or_else(|| {
+                let context = if wrong_channel {
+                    self.configuration
+                        .connection_close_observer()
+                        .and_then(|observer| observer.received(&close, false))
+                } else {
+                    None
+                };
+                Arc::new(ReceivedClose::new(close, context))
+            });
+            self.connection_status.set_remote_close(close)
+        });
+        if wrong_channel {
+            let kind = if id == 0 {
+                AMQPHardError::CHANNELERROR
+            } else {
+                AMQPHardError::COMMANDINVALID
+            };
+            let error = AMQPError::new(
+                kind.into(),
+                format!("method {class_id}.{method_id} received on channel {id}").into(),
+            );
+            return self.channel0.reject_frame_error(
+                0,
+                Error::from(ErrorKind::ProtocolViolation(error)).with_remote_close(close),
+                class_id,
+                method_id,
+            );
+        }
+        Err(match close {
+            Some(close) => {
+                Error::from(ErrorKind::InvalidChannel(id)).with_remote_close(Some(close))
+            }
+            None => self.invalid_channel_error(id),
+        })
     }
 
     pub(crate) fn handle_content_header_frame(
@@ -428,6 +446,13 @@ impl Channels {
                     )?;
                 }
             }
+            AMQPFrame::Body(0, _) => {
+                let error = AMQPError::new(
+                    AMQPHardError::CHANNELERROR.into(),
+                    "body frame received on channel 0".into(),
+                );
+                return self.channel0.report_protocol_violation(error, 0, 0);
+            }
             AMQPFrame::Body(channel_id, payload) => {
                 self.handle_body_frame(channel_id, payload)?;
             }
@@ -444,6 +469,8 @@ impl Channels {
         use channel::AMQPMethod::{Close, OpenOk};
 
         let (id, answer) = match frame {
+            // A connection method never belongs to the retired channel.
+            AMQPFrame::Method(_, AMQPClass::Connection(_)) => return false,
             AMQPFrame::Method(id, method) => (
                 *id,
                 matches!(method, AMQPClass::Channel(Close(_) | OpenOk(_))),

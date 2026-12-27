@@ -1272,3 +1272,61 @@ async fn parsed_rejections_answer_only_after_open_is_written() {
         }
     }
 }
+
+#[tokio::test]
+async fn wrong_method_routes_and_control_body_are_connection_exceptions() {
+    for (id, mut frame, expected) in [
+        (
+            0u16,
+            encode(&AMQPFrame::Method(
+                1,
+                AMQPClass::Channel(channel::AMQPMethod::Flow(channel::Flow { active: false })),
+            )),
+            (504, 20, 20),
+        ),
+        (0, encode(&AMQPFrame::Body(1, vec![1])), (504, 0, 0)),
+        (
+            1,
+            encode(&AMQPFrame::Method(
+                0,
+                AMQPClass::Connection(connection::AMQPMethod::Open(connection::Open::default())),
+            )),
+            (503, 10, 40),
+        ),
+        (
+            5,
+            encode(&AMQPFrame::Method(
+                0,
+                AMQPClass::Connection(connection::AMQPMethod::Open(connection::Open::default())),
+            )),
+            (503, 10, 40),
+        ),
+    ] {
+        frame[1..3].copy_from_slice(&id.to_be_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (go, gate) = tokio::sync::oneshot::channel();
+        let peer = async {
+            let mut stream = established(listener, 8192, 0).await;
+            open_channel(&mut stream, 1).await;
+            gate.await.unwrap();
+            stream.write_all(&frame).await.unwrap();
+            let AMQPFrame::Method(0, AMQPClass::Connection(connection::AMQPMethod::Close(close))) =
+                read_method(&mut stream).await
+            else {
+                panic!("expected connection exception")
+            };
+            assert_eq!(
+                (close.reply_code, close.class_id, close.method_id),
+                expected
+            );
+        };
+        let client = async {
+            let connection = connect(address, "").await.unwrap();
+            let _channel = connection.create_channel().await.unwrap();
+            go.send(()).unwrap();
+            until(|| connection.status().errored()).await;
+        };
+        ends(async { tokio::join!(peer, client) }).await;
+    }
+}

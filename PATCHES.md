@@ -2358,3 +2358,17 @@ and the peer needs the connection exception. Tested on both sides of Open
 by parsed_rejections_answer_only_after_open_is_written. Inherited, unreported
 by owner decision. Recheck each release and retire when both failures are
 answered without delivering malformed properties.
+
+## Check method routes before dispatch (Boundless #2518, #2644, #2645)
+
+Upstream dispatches channel methods on zero and lets channel lookup and
+receiver availability choose the error for connection methods elsewhere.
+Boundless must never answer a Flow on zero or lose a connection exception
+to a missing or retired channel. Reject channel methods and bodies on zero
+with 504 and connection methods elsewhere with 503. Keep the original
+Close facts and observer before rejection, ignore late traffic belonging to
+retired channels as before and retain the guarded Close write. Covered by
+wrong_method_routes_and_control_body_are_connection_exceptions and
+remote_close_tests (including pending calls and synthetic partial content).
+Inherited, unreported by owner decision. Check each release for equivalent
+routing, error codes and Close retention before retiring.
