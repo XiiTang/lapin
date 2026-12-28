@@ -508,6 +508,14 @@ fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
                 }
                 let (channel, _rpc) = channel(crate::ConnectionProperties::default());
                 channel.status.set_confirm();
+                let (notify, noticed) = mpsc::channel();
+                let watched = channel.clone();
+                channel.observe_confirmed_return(move |notice| {
+                    // The return waits with the publish, and nothing is locked.
+                    assert!(watched.return_pending());
+                    assert!(watched.returned_messages.has_return());
+                    notify.send(notice).unwrap();
+                });
                 let publish = |mandatory, key: &'static str| {
                     let (send, recv) = mpsc::channel();
                     let write = channel
@@ -542,7 +550,13 @@ fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
                 channel
                     .handle_content_header_frame(60, 2, BasicProperties::default())
                     .unwrap();
+                assert!(noticed.try_recv().is_err());
                 channel.handle_body_frame(b"bb".to_vec()).unwrap();
+                let notice = noticed.try_recv().unwrap();
+                assert_eq!(
+                    (notice.reply_code, notice.routing_key.as_str()),
+                    (312, "bb")
+                );
                 let confirm = |delivery_tag| {
                     receive(if nack {
                         Method::Nack(basic::Nack {

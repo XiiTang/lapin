@@ -2494,3 +2494,18 @@ disconnect_after_recover_refusal_cannot_overtake_channel_close_ok holds
 the observer across native disconnect submission and checks both exchanges
 on the wire. Unreported by owner decision. Reassess at each release and
 retire when upstream orders both replies before subsequent local close.
+
+## Report a publish's return before its confirmation (Boundless AMQP 0-9-1)
+
+A return on a confirming channel waits in the channel until the confirmation
+takes it, so a caller learns that a message was unroutable only with the
+broker's decision. `Channel::observe_confirmed_return` gives the next
+returnable publish an observer. It gets the reply code and text, exchange and
+routing key once the returned content is complete, outside the channel's
+status and return locks. The confirmation keeps the message and its
+reservation as before. The confirmation, a channel failure or a replacement
+drops an unused observer. One returnable publish at a time stays the caller's
+rule, so the observer cannot meet another publish's return.
+
+`single_and_batch_confirms_keep_returns_with_the_eligible_tag` covers the
+order. Unreported. Reassess when upstream exposes returns before confirms.

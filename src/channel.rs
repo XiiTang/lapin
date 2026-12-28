@@ -895,7 +895,7 @@ impl Channel {
         size: PayloadSize,
         properties: BasicProperties,
     ) -> Result<()> {
-        self.status.set_content_length(
+        let result = self.status.set_content_length(
             self.id,
             class_id,
             size,
@@ -936,11 +936,13 @@ impl Channel {
                 self.report_protocol_violation(error, class_id, 0)
             },
             |msg| self.handle_invalid_contents(msg, class_id, 0),
-        )
+        );
+        self.returned_messages.report_return();
+        result
     }
 
     pub(crate) fn handle_body_frame(&self, payload: Vec<u8>) -> Result<()> {
-        self.status.receive(
+        let result = self.status.receive(
             self.id,
             payload.len() as PayloadSize,
             |delivery_cause, remaining_size, confirm_mode| match delivery_cause {
@@ -958,7 +960,9 @@ impl Channel {
                 }
             },
             |msg| self.handle_invalid_contents(msg, 0, 0),
-        )
+        );
+        self.returned_messages.report_return();
+        result
     }
 
     pub(crate) fn topology(&self) -> ChannelDefinition {
@@ -967,6 +971,20 @@ impl Channel {
             queues: self.local_registry.queues_topology(),
             consumers: self.consumers.topology(),
         }
+    }
+
+    /// Observe the Basic.Return of the next mandatory or immediate publish on
+    /// this confirming channel, as soon as its content is complete and before
+    /// its confirmation. Install it before that publish. The confirmation, a
+    /// channel failure or a later observer drops it unused.
+    ///
+    /// It runs on the connection's worker outside the channel's locks. It must
+    /// not block. The confirmation still carries the message.
+    pub fn observe_confirmed_return(
+        &self,
+        observer: impl FnOnce(crate::message::ReturnNotice) + Send + 'static,
+    ) {
+        self.returned_messages.observe_return(Box::new(observer));
     }
 
     /// Whether a confirming publish can still receive a Basic.Return.

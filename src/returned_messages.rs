@@ -1,5 +1,7 @@
 use crate::{
-    BasicProperties, Promise, message::BasicReturnMessage, publisher_confirm::Confirmation,
+    BasicProperties, Promise,
+    message::{BasicReturnMessage, ReturnNotice},
+    publisher_confirm::Confirmation,
     types::PayloadSize,
 };
 use std::{
@@ -7,6 +9,8 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 use tracing::{trace, warn};
+
+type ReturnObserver = Box<dyn FnOnce(ReturnNotice) + Send>;
 
 #[derive(Clone, Default)]
 pub(crate) struct ReturnedMessages(Arc<Mutex<Inner>>);
@@ -53,8 +57,28 @@ impl ReturnedMessages {
         self.lock_inner().waiting_message.is_some()
     }
 
+    /// Ends the returnable publish, with its observer.
     pub(crate) fn take_return(&self) -> Option<BasicReturnMessage> {
-        self.lock_inner().waiting_message.take()
+        let mut inner = self.lock_inner();
+        let observer = inner.observer.take();
+        let message = inner.waiting_message.take();
+        drop(inner);
+        drop(observer);
+        message
+    }
+
+    pub(crate) fn observe_return(&self, observer: ReturnObserver) {
+        let replaced = self.lock_inner().observer.replace(observer);
+        drop(replaced);
+    }
+
+    /// Hands a complete return to its publish's observer. The caller holds no
+    /// channel lock.
+    pub(crate) fn report_return(&self) {
+        let news = self.lock_inner().news.take();
+        if let Some((observer, notice)) = news {
+            observer(notice);
+        }
     }
 
     pub(crate) fn clear_dropped_confirms(&self) {
@@ -82,6 +106,8 @@ impl fmt::Debug for ReturnedMessages {
 #[derive(Default)]
 struct Inner {
     discard_non_confirm: bool,
+    observer: Option<ReturnObserver>,
+    news: Option<(ReturnObserver, ReturnNotice)>,
     current_message: Option<BasicReturnMessage>,
     non_confirm_messages: Vec<BasicReturnMessage>,
     waiting_message: Option<BasicReturnMessage>,
@@ -124,6 +150,10 @@ impl Inner {
         if let Some(message) = self.current_message.take() {
             warn!("Server returned us a message");
             if confirm_mode {
+                self.news = self
+                    .observer
+                    .take()
+                    .map(|observer| (observer, ReturnNotice::of(&message)));
                 self.waiting_message = Some(message);
             } else if !self.discard_non_confirm {
                 self.non_confirm_messages.push(message);
