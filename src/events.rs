@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, types::ShortString};
 use flume::{Receiver, Sender};
 use futures_core::Stream;
 use std::{
@@ -188,7 +188,7 @@ impl EventsSender {
         self.send(Event::Connected);
     }
 
-    pub(crate) fn connection_blocked(&self, reason: String) {
+    pub(crate) fn connection_blocked(&self, reason: ShortString) {
         self.send(Event::ConnectionBlocked(reason));
     }
 
@@ -218,7 +218,7 @@ pub enum Event {
     Connected,
     /// The broker has blocked the connection due to resource constraints.
     /// The inner string is the human-readable reason supplied by the broker.
-    ConnectionBlocked(String),
+    ConnectionBlocked(ShortString),
     /// The broker has unblocked the connection.
     ConnectionUnblocked,
     /// The broker has changed the allowed flow direction.

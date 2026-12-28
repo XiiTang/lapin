@@ -1468,7 +1468,7 @@ impl Channel {
 
     fn on_connection_blocked_received(&self, method: protocol::connection::Blocked) -> Result<()> {
         self.connection_status.block();
-        self.events_sender.connection_blocked(method.reason.into());
+        self.events_sender.connection_blocked(method.reason);
         Ok(())
     }
 

@@ -56,7 +56,7 @@ futures-io = "^0.3.31"
 
 [dependencies.amq-protocol]
 git = "https://github.com/XiiTang/amq-protocol"
-rev = "a85efeaa0a1e37b550356d704fd4e37fae21ad2b"
+rev = "837e12bfa46bb62862c7339a1bcaa80ea2b3b1e3"
 default-features = false
 
 [dependencies.async-rs]

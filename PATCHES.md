@@ -2326,6 +2326,17 @@ Exercise registration, cancellation, topology removal and content header
 lookups in the unit and content_header_frame_max suites. Boundless checks
 the original bytes on delivery, Get and return replay with a controlled peer.
 
+## Explanations keep their bytes (Boundless #3872)
+
+Follow the codec revision that preserves the reply text of both Close methods
+and the Connection.Blocked reason. RemoteClose already carries the whole Close.
+Event::ConnectionBlocked now carries the ShortString instead of a String, whose
+conversion would keep only the diagnostic view of bytes that are not UTF-8.
+Upstream refuses these methods as malformed and ends the connection. With this
+patch they take the ordinary Close and Blocked paths, unchanged. Boundless
+drives a channel refusal beside a working sibling, a connection refusal and a
+Blocked notice with such bytes.
+
 ## Bound multiple publisher confirms (#2506)
 
 Inherited from 4.13.1 (b26ca483). A multiple Basic.Ack or Basic.Nack
