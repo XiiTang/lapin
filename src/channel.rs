@@ -21,7 +21,7 @@ use crate::{
     publisher_confirm::{Confirmation, PublisherConfirm},
     queue::Queue,
     registry::Registry,
-    returned_messages::ReturnedMessages,
+    returned_messages::{Handover, ReturnedMessages},
     socket_state::SocketStateHandle,
     topology::ChannelDefinition,
     types::*,
@@ -459,10 +459,15 @@ impl Channel {
         self.wait_for_confirms_completion().await
     }
 
-    /// Stop collecting future non-confirm returns on a dedicated channel
-    /// that has no return reader. Confirmed publications are unaffected.
-    pub fn discard_non_confirm_returns(&self) {
-        self.returned_messages.discard_non_confirm_returns();
+    /// From now on, report a returned message that no confirmation is due for
+    /// as [`Event::Returned`], in order with the connection's other events,
+    /// instead of collecting it for [`wait_for_confirms`]. Without an events
+    /// listener it is dropped. Confirmed publications are unaffected.
+    ///
+    /// [`Event::Returned`]: crate::Event::Returned
+    /// [`wait_for_confirms`]: Self::wait_for_confirms
+    pub fn report_returns_as_events(&self) {
+        self.returned_messages.returns_as_events();
     }
 
     /// Admit the legacy confirm drain and expose its native completion receiver.
@@ -937,7 +942,7 @@ impl Channel {
             },
             |msg| self.handle_invalid_contents(msg, class_id, 0),
         );
-        self.returned_messages.report_return();
+        self.hand_over_return();
         result
     }
 
@@ -961,7 +966,7 @@ impl Channel {
             },
             |msg| self.handle_invalid_contents(msg, 0, 0),
         );
-        self.returned_messages.report_return();
+        self.hand_over_return();
         result
     }
 
@@ -973,16 +978,34 @@ impl Channel {
         }
     }
 
-    /// Observe the Basic.Return of the next mandatory or immediate publish on
+    /// The key the channel's observer knows it by, or its wire number.
+    fn key(&self) -> u64 {
+        self.remote_close_observer
+            .as_ref()
+            .and_then(|observer| observer.channel_key())
+            .unwrap_or(u64::from(self.id))
+    }
+
+    fn hand_over_return(&self) {
+        match self.returned_messages.take_handover() {
+            Some(Handover::Publish(observer, message)) => observer(message),
+            Some(Handover::Event(message)) => self.events_sender.returned(self.key(), message),
+            None => {}
+        }
+    }
+
+    /// Take the Basic.Return of the next mandatory or immediate publish on
     /// this confirming channel, as soon as its content is complete and before
-    /// its confirmation. Install it before that publish. The confirmation, a
-    /// channel failure or a later observer drops it unused.
+    /// its confirmation, which then carries no message. Install it before that
+    /// publish. The confirmation, a channel failure or a later observer drops
+    /// it unused.
     ///
     /// It runs on the connection's worker outside the channel's locks. It must
-    /// not block. The confirmation still carries the message.
+    /// not block. The message holds its part of the receive limits until it is
+    /// dropped, and what the confirmation waits behind can need that part.
     pub fn observe_confirmed_return(
         &self,
-        observer: impl FnOnce(crate::message::ReturnNotice) + Send + 'static,
+        observer: impl FnOnce(BasicReturnMessage) + Send + 'static,
     ) {
         self.returned_messages.observe_return(Box::new(observer));
     }
@@ -1528,17 +1551,12 @@ impl Channel {
         }) {
             return Ok(());
         }
-        let key = self
-            .remote_close_observer
-            .as_ref()
-            .and_then(|observer| observer.channel_key())
-            .unwrap_or_else(|| u64::from(self.id));
         self.internal_rpc.spawn_peer_reply(|| {
             self.channel_flow_ok_completion(ChannelFlowOkOptions {
                 active: method.active,
             })
         });
-        self.events_sender.send_flow(key, method.active);
+        self.events_sender.send_flow(self.key(), method.active);
         self.wake();
         Ok(())
     }

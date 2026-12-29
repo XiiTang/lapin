@@ -2306,16 +2306,6 @@ typed FrameTooLarge sizes and Close(501) instead of upstream's generic
 protocol error. content_header_frame_max checks growth, the guard and
 the unchanged body ceiling. Other frame and outbound limits are unchanged.
 
-## Unreadable returns (Boundless #2896)
-
-The fork's receive reservations stay with completed non-confirm returns
-until a reader drains them. Boundless dedicates each Tx channel permanently
-to transactions with no such reader. Allow it to discard future non-confirm
-returns at completion. Upstream collection remains the default. Size checks,
-assembly, individual confirms, close and error handling stay unchanged.
-returns_without_a_reader_release_the_shared_budget_at_completion checks 65
-empty returns, a body and a normal channel sharing the budget.
-
 ## Relayed message bytes (Boundless #3457)
 
 Follow the codec revision preserving publisher short strings. Registry and
@@ -2495,17 +2485,30 @@ the observer across native disconnect submission and checks both exchanges
 on the wire. Unreported by owner decision. Reassess at each release and
 retire when upstream orders both replies before subsequent local close.
 
-## Report a publish's return before its confirmation (Boundless AMQP 0-9-1)
+## Hand each return over at once (Boundless #2896, #3869)
 
-A return on a confirming channel waits in the channel until the confirmation
-takes it, so a caller learns that a message was unroutable only with the
-broker's decision. `Channel::observe_confirmed_return` gives the next
-returnable publish an observer. It gets the reply code and text, exchange and
-routing key once the returned content is complete, outside the channel's
-status and return locks. The confirmation keeps the message and its
-reservation as before. The confirmation, a channel failure or a replacement
-drops an unused observer. One returnable publish at a time stays the caller's
-rule, so the observer cannot meet another publish's return.
+Upstream keeps a complete return in the channel: with confirms until the
+confirmation takes it, otherwise until wait_for_confirms drains it. The fork
+charges it to the connection's receive limits meanwhile. Returns that nobody
+collects then stop the reader, and returns on several channels can hold up the
+confirmations behind them.
 
-`single_and_batch_confirms_keep_returns_with_the_eligible_tag` covers the
-order. Unreported. Reassess when upstream exposes returns before confirms.
+`Channel::observe_confirmed_return` gives the next returnable publish an
+observer. It takes the message once the content is complete, outside the
+channel's status and return locks, and the confirmation then carries none.
+Dropping the message returns its part of the limits. The confirmation, a
+channel failure or a replacement drops an unused observer. One returnable
+publish at a time stays the caller's rule, so the observer cannot meet another
+publish's return. Without an observer the confirmation carries the message as
+upstream does.
+
+`Channel::report_returns_as_events` reports every other return of that channel,
+transactional ones included, as `Event::Returned`, in order with the
+connection's other events and with the channel's key. It keeps its part of the
+limits until it is dropped, and a full event queue holds it like any ordinary
+event. `Event` is no longer `Clone`. Upstream collection stays the default.
+
+Covered by single_and_batch_confirms_keep_returns_with_the_eligible_tag,
+returns_are_events_in_order_and_hold_the_limit_until_dropped and
+returns_with_a_confirmation_due_do_not_hold_up_the_confirmations. Unreported.
+Reassess when upstream hands returns to a callback or bounds what it keeps.

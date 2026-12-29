@@ -1,7 +1,5 @@
 use crate::{
-    BasicProperties, Promise,
-    message::{BasicReturnMessage, ReturnNotice},
-    publisher_confirm::Confirmation,
+    BasicProperties, Promise, message::BasicReturnMessage, publisher_confirm::Confirmation,
     types::PayloadSize,
 };
 use std::{
@@ -10,14 +8,23 @@ use std::{
 };
 use tracing::{trace, warn};
 
-type ReturnObserver = Box<dyn FnOnce(ReturnNotice) + Send>;
+type ReturnObserver = Box<dyn FnOnce(BasicReturnMessage) + Send>;
+
+/// A complete return that leaves the channel, for its caller to hand on
+/// without the channel's locks.
+pub(crate) enum Handover {
+    /// To the observer of the publish it belongs to.
+    Publish(ReturnObserver, BasicReturnMessage),
+    /// To the connection's events: no confirmation is due for it.
+    Event(BasicReturnMessage),
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ReturnedMessages(Arc<Mutex<Inner>>);
 
 impl ReturnedMessages {
-    pub(crate) fn discard_non_confirm_returns(&self) {
-        self.lock_inner().discard_non_confirm = true;
+    pub(crate) fn returns_as_events(&self) {
+        self.lock_inner().as_events = true;
     }
 
     pub(crate) fn start_new_delivery(&self, message: BasicReturnMessage) {
@@ -53,13 +60,15 @@ impl ReturnedMessages {
         self.lock_inner().register_dropped_confirm(promise);
     }
 
+    /// Whether the returnable publish has its return, here or handed over.
     pub(crate) fn has_return(&self) -> bool {
-        self.lock_inner().waiting_message.is_some()
+        self.lock_inner().returned
     }
 
     /// Ends the returnable publish, with its observer.
     pub(crate) fn take_return(&self) -> Option<BasicReturnMessage> {
         let mut inner = self.lock_inner();
+        inner.returned = false;
         let observer = inner.observer.take();
         let message = inner.waiting_message.take();
         drop(inner);
@@ -72,13 +81,9 @@ impl ReturnedMessages {
         drop(replaced);
     }
 
-    /// Hands a complete return to its publish's observer. The caller holds no
-    /// channel lock.
-    pub(crate) fn report_return(&self) {
-        let news = self.lock_inner().news.take();
-        if let Some((observer, notice)) = news {
-            observer(notice);
-        }
+    /// What the last content completed, for the caller to hand on.
+    pub(crate) fn take_handover(&self) -> Option<Handover> {
+        self.lock_inner().handover.take()
     }
 
     pub(crate) fn clear_dropped_confirms(&self) {
@@ -105,9 +110,10 @@ impl fmt::Debug for ReturnedMessages {
 
 #[derive(Default)]
 struct Inner {
-    discard_non_confirm: bool,
+    as_events: bool,
+    returned: bool,
     observer: Option<ReturnObserver>,
-    news: Option<(ReturnObserver, ReturnNotice)>,
+    handover: Option<Handover>,
     current_message: Option<BasicReturnMessage>,
     non_confirm_messages: Vec<BasicReturnMessage>,
     waiting_message: Option<BasicReturnMessage>,
@@ -150,12 +156,14 @@ impl Inner {
         if let Some(message) = self.current_message.take() {
             warn!("Server returned us a message");
             if confirm_mode {
-                self.news = self
-                    .observer
-                    .take()
-                    .map(|observer| (observer, ReturnNotice::of(&message)));
-                self.waiting_message = Some(message);
-            } else if !self.discard_non_confirm {
+                self.returned = true;
+                match self.observer.take() {
+                    Some(observer) => self.handover = Some(Handover::Publish(observer, message)),
+                    None => self.waiting_message = Some(message),
+                }
+            } else if self.as_events {
+                self.handover = Some(Handover::Event(message));
+            } else {
                 self.non_confirm_messages.push(message);
             }
         }
@@ -208,52 +216,4 @@ impl Inner {
         }
         messages
     }
-}
-
-#[test]
-fn returns_without_a_reader_release_the_shared_budget_at_completion() {
-    use crate::limits::{Budget, ReceiveLimits};
-    let budget = Budget::new(ReceiveLimits {
-        message_bytes: 1,
-        retained_bytes: 1,
-        retained_messages: 64,
-    });
-    let tx = ReturnedMessages::default();
-    tx.discard_non_confirm_returns();
-    let normal = ReturnedMessages::default();
-    for (owner, count) in [(&tx, 65), (&normal, 1)] {
-        for _ in 0..count {
-            owner.start_new_delivery(BasicReturnMessage::new(
-                "".into(),
-                "missing".into(),
-                312,
-                "no route".into(),
-                Default::default(),
-            ));
-            owner.handle_content_header_frame(
-                0,
-                Default::default(),
-                Some(budget.reserve(0).unwrap()),
-                false,
-            );
-        }
-        owner.start_new_delivery(BasicReturnMessage::new(
-            "".into(),
-            "missing".into(),
-            312,
-            "no route".into(),
-            Default::default(),
-        ));
-        owner.handle_content_header_frame(
-            1,
-            Default::default(),
-            Some(budget.reserve(1).unwrap()),
-            false,
-        );
-        assert!(!budget.has_room(1));
-        owner.handle_body_frame(0, vec![1], false);
-    }
-    assert!(tx.drain().is_empty());
-    assert_eq!(normal.drain().len(), 2);
-    assert!(budget.has_room(1));
 }

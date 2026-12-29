@@ -1,4 +1,4 @@
-use crate::{Error, types::ShortString};
+use crate::{Error, message::BasicReturnMessage, types::ShortString};
 use flume::{Receiver, Sender};
 use futures_core::Stream;
 use std::{
@@ -200,6 +200,13 @@ impl EventsSender {
         self.send(Event::SendFlow { channel, active });
     }
 
+    pub(crate) fn returned(&self, channel: u64, message: BasicReturnMessage) {
+        self.send(Event::Returned {
+            channel,
+            message: Box::new(message),
+        });
+    }
+
     pub(crate) fn error(&self, error: Error) {
         self.send(Event::Error(error));
     }
@@ -211,7 +218,7 @@ impl EventsSender {
 /// as the connection progresses through its lifecycle.
 ///
 /// [`Connection::events_listener`]: crate::Connection::events_listener
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Event {
     /// The connection has been established (or re-established after recovery).
@@ -228,6 +235,17 @@ pub enum Event {
         channel: u64,
         /// Whether publishing is permitted.
         active: bool,
+    },
+    /// The broker returned a message that no confirmation is due for, on a
+    /// channel with [`Channel::report_returns_as_events`]. It holds its part
+    /// of the receive limits until it is dropped.
+    ///
+    /// [`Channel::report_returns_as_events`]: crate::Channel::report_returns_as_events
+    Returned {
+        /// The application key when supplied, otherwise the wire channel.
+        channel: u64,
+        /// The returned message.
+        message: Box<BasicReturnMessage>,
     },
     /// An error occurred on the connection. A full queue may omit this
     /// notification. The selected error is available on ConnectionStatus.

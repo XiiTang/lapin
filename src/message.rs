@@ -211,30 +211,6 @@ impl BasicReturnMessage {
     }
 }
 
-/// Why and where a published message came back, without its content.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ReturnNotice {
-    /// AMQP reply code indicating why the message was returned.
-    pub reply_code: ReplyCode,
-    /// Human-readable explanation for the return.
-    pub reply_text: ShortString,
-    /// The exchange the message was published to.
-    pub exchange: ShortString,
-    /// The routing key the message was published with.
-    pub routing_key: ShortString,
-}
-
-impl ReturnNotice {
-    pub(crate) fn of(message: &BasicReturnMessage) -> Self {
-        Self {
-            reply_code: message.reply_code,
-            reply_text: message.reply_text.clone(),
-            exchange: message.delivery.exchange.clone(),
-            routing_key: message.delivery.routing_key.clone(),
-        }
-    }
-}
-
 impl Deref for BasicReturnMessage {
     type Target = Delivery;
 

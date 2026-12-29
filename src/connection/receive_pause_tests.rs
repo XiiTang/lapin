@@ -777,3 +777,177 @@ async fn retirement_sink_follows_the_original_cancel_across_tag_reuse() {
     ends(connection.close(200, "done".into())).await.unwrap();
     ends(peer).await.unwrap();
 }
+
+/// A Basic.Return of `body` on channel `id`, whole.
+async fn give_back(stream: &mut TcpStream, id: u16, body: &[u8]) {
+    let returned = basic::AMQPMethod::Return(basic::Return {
+        reply_code: 312,
+        reply_text: "NO_ROUTE".into(),
+        exchange: "".into(),
+        routing_key: "nowhere".into(),
+    });
+    send(stream, id, AMQPClass::Basic(returned)).await;
+    let header = AMQPContentHeader {
+        class_id: 60,
+        body_size: body.len() as u64,
+        properties: Default::default(),
+    };
+    write(stream, AMQPFrame::Header(id, header)).await;
+    if !body.is_empty() {
+        write(stream, AMQPFrame::Body(id, body.to_vec())).await;
+    }
+}
+
+/// A returned message no confirmation is due for is an event in its place
+/// among the others. It keeps its part of the receive limits until it is
+/// dropped, so reading pauses at the full limit and goes on from there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returns_are_events_in_order_and_hold_the_limit_until_dropped() {
+    const RETURNS: u8 = 5;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (reported, report) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let mut stream = established(listener).await;
+        open_channel(&mut stream).await;
+        report.await.unwrap();
+        for index in 0..RETURNS {
+            give_back(&mut stream, 1, &[index]).await;
+            let unblocked = connection::AMQPMethod::Unblocked(connection::Unblocked {});
+            send(&mut stream, 0, AMQPClass::Connection(unblocked)).await;
+        }
+        close(&mut stream).await;
+    });
+    let connection = connect(
+        address,
+        Some(ReceiveLimits {
+            message_bytes: 1,
+            retained_bytes: 2,
+            retained_messages: 2,
+        }),
+    )
+    .await;
+    let mut events = Box::pin(connection.events_listener());
+    let channel = ends(connection.create_channel()).await.unwrap();
+    channel.report_returns_as_events();
+    reported.send(()).unwrap();
+    let budget = connection
+        .configuration
+        .negotiated_config
+        .budget
+        .clone()
+        .unwrap();
+    until(|| budget.waiting()).await;
+    for index in 0..RETURNS {
+        let mut event = ends(events.next()).await.unwrap();
+        if index == 0 && matches!(event, crate::Event::Connected) {
+            event = ends(events.next()).await.unwrap();
+        }
+        let crate::Event::Returned {
+            channel: 1,
+            message,
+        } = event
+        else {
+            panic!("return {index} expected, got {event:?}")
+        };
+        assert_eq!(
+            (message.reply_code, message.delivery.data.as_slice()),
+            (312, &[index][..])
+        );
+        drop(message);
+        ends(expect_unblocked(&mut events, false)).await;
+    }
+    assert!(ends(channel.wait_for_confirms()).await.unwrap().is_empty());
+    ends(connection.close(200, "done".into())).await.unwrap();
+    ends(peer).await.unwrap();
+}
+
+/// Returns on two channels fill the limit while both confirmations are behind
+/// them. The observer has each message at once, so the confirmations come.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn returns_with_a_confirmation_due_do_not_hold_up_the_confirmations() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let peer = tokio::spawn(async move {
+        let mut stream = established(listener).await;
+        for id in [1, 2] {
+            assert!(matches!(
+                read(&mut stream).await,
+                AMQPFrame::Method(channel, AMQPClass::Channel(channel::AMQPMethod::Open(_)))
+                    if channel == id
+            ));
+            let opened = channel::AMQPMethod::OpenOk(channel::OpenOk {});
+            send(&mut stream, id, AMQPClass::Channel(opened)).await;
+            assert!(matches!(
+                read(&mut stream).await,
+                AMQPFrame::Method(_, AMQPClass::Confirm(_))
+            ));
+            let selected = amq_protocol::protocol::confirm::AMQPMethod::SelectOk(
+                amq_protocol::protocol::confirm::SelectOk {},
+            );
+            send(&mut stream, id, AMQPClass::Confirm(selected)).await;
+        }
+        let mut bodies = 0;
+        while bodies < 2 {
+            bodies += u8::from(matches!(read(&mut stream).await, AMQPFrame::Body(..)));
+        }
+        for id in [1, 2] {
+            give_back(&mut stream, id, b"x").await;
+        }
+        for id in [1, 2] {
+            let ack = basic::AMQPMethod::Ack(basic::Ack {
+                delivery_tag: 1,
+                multiple: false,
+            });
+            send(&mut stream, id, AMQPClass::Basic(ack)).await;
+        }
+        close(&mut stream).await;
+    });
+    let connection = connect(
+        address,
+        Some(ReceiveLimits {
+            message_bytes: 1,
+            retained_bytes: 1,
+            retained_messages: 1,
+        }),
+    )
+    .await;
+    let (returned, mut returns) = tokio::sync::mpsc::unbounded_channel();
+    let mut channels = Vec::new();
+    for _ in 0..2 {
+        let channel = ends(connection.create_channel()).await.unwrap();
+        ends(channel.confirm_select(Default::default()))
+            .await
+            .unwrap();
+        channels.push(channel);
+    }
+    let mut confirms = Vec::new();
+    for channel in channels {
+        let returned = returned.clone();
+        channel.observe_confirmed_return(move |message| {
+            // What outlives this call no longer holds the limit.
+            returned.send(message.delivery.data.clone()).unwrap();
+        });
+        let options = crate::options::BasicPublishOptions {
+            mandatory: true,
+            ..Default::default()
+        };
+        let confirm = channel
+            .basic_publish(
+                "".into(),
+                "nowhere".into(),
+                options,
+                b"x",
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        confirms.push((channel, confirm));
+    }
+    for (_channel, confirm) in confirms {
+        assert_eq!(ends(confirm).await.unwrap(), crate::Confirmation::Ack(None));
+        assert_eq!(ends(returns.recv()).await.unwrap(), b"x");
+    }
+    ends(connection.close(200, "done".into())).await.unwrap();
+    ends(peer).await.unwrap();
+}

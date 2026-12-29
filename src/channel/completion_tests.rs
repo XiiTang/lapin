@@ -502,7 +502,7 @@ fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
     use protocol::basic::{self, AMQPMethod as Method};
     for multiple in [false, true] {
         for nack in [false, true] {
-            for all in [false, true] {
+            for (all, observed) in [(false, false), (false, true), (true, false), (true, true)] {
                 if all && !multiple {
                     continue;
                 }
@@ -510,12 +510,14 @@ fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
                 channel.status.set_confirm();
                 let (notify, noticed) = mpsc::channel();
                 let watched = channel.clone();
-                channel.observe_confirmed_return(move |notice| {
-                    // The return waits with the publish, and nothing is locked.
-                    assert!(watched.return_pending());
-                    assert!(watched.returned_messages.has_return());
-                    notify.send(notice).unwrap();
-                });
+                if observed {
+                    channel.observe_confirmed_return(move |message| {
+                        // The publish still waits, and nothing is locked.
+                        assert!(watched.return_pending());
+                        assert!(watched.returned_messages.has_return());
+                        notify.send(message).unwrap();
+                    });
+                }
                 let publish = |mandatory, key: &'static str| {
                     let (send, recv) = mpsc::channel();
                     let write = channel
@@ -552,11 +554,7 @@ fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
                     .unwrap();
                 assert!(noticed.try_recv().is_err());
                 channel.handle_body_frame(b"bb".to_vec()).unwrap();
-                let notice = noticed.try_recv().unwrap();
-                assert_eq!(
-                    (notice.reply_code, notice.routing_key.as_str()),
-                    (312, "bb")
-                );
+                assert!(channel.returned_messages.has_return());
                 let confirm = |delivery_tag| {
                     receive(if nack {
                         Method::Nack(basic::Nack {
@@ -583,13 +581,16 @@ fn single_and_batch_confirms_keep_returns_with_the_eligible_tag() {
                     _ => panic!("wrong confirmation"),
                 };
                 assert!(message(a.try_recv().unwrap().unwrap()).is_none());
+                // One place has the message: its observer, or the confirmation.
+                let confirmed = message(b.try_recv().unwrap().unwrap());
+                assert_eq!(confirmed.is_none(), observed);
+                let returned = confirmed.or_else(|| noticed.try_recv().ok()).unwrap();
                 assert_eq!(
-                    message(b.try_recv().unwrap().unwrap())
-                        .unwrap()
-                        .delivery
-                        .data,
-                    b"bb"
+                    (returned.reply_code, returned.delivery.routing_key.as_str()),
+                    (312, "bb")
                 );
+                assert_eq!(returned.delivery.data, b"bb");
+                assert!(!channel.returned_messages.has_return());
             }
         }
     }
