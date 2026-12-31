@@ -2512,3 +2512,26 @@ Covered by single_and_batch_confirms_keep_returns_with_the_eligible_tag,
 returns_are_events_in_order_and_hold_the_limit_until_dropped and
 returns_with_a_confirmation_due_do_not_hold_up_the_confirmations. Unreported.
 Reassess when upstream hands returns to a callback or bounds what it keeps.
+
+## Keep the supplied driver on early handshake failure (Boundless #4090)
+
+Upstream v4.13.1 starts I/O before setting the connection to Connecting.
+Its async connector reports a failure directly and has no caller-owned
+driver. The supplied connector in this fork also started I/O first, then
+dropped the only join handle when the state check failed. Drop requests a
+stop. It cannot wait for thread exit or report a panic.
+
+Once the thread starts, Connection::from_connector_completion returns the
+driver with a failed handshake even if admission fails synchronously.
+A failed dial leaves its cause in the connection before teardown can record
+a stop. A failed transport has its selected I/O error. Keep those causes
+when a state refusal would hide them. Authentication preflight and thread
+creation failures remain constructor errors. The ordinary connector,
+retry, cancellation, deadlines and close policy are unchanged.
+
+Boundless amqp091::State::open installs State::cleanup with its reserved
+join permit before consuming the completion. The connection test
+early_failure_keeps_the_driver_joinable holds thread exit before the state
+check for both EOF and connection refusal. The handshake and join must
+both report the original I/O failure. Boundless also exercises a peer
+closing after the header and joins an I/O panic with an outstanding child.

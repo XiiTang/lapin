@@ -121,6 +121,21 @@ impl ConnectionStatus {
         self.read().error.clone()
     }
 
+    pub(crate) fn handshake_failure(&self, error: Error) -> Error {
+        if !matches!(error.kind(), ErrorKind::InvalidConnectionState(_)) {
+            return error;
+        }
+        // A failed dial leaves its error in poison before teardown can
+        // mark the driver stopped. After a successful dial use the I/O end.
+        let state = self.read();
+        state
+            .poison
+            .as_ref()
+            .or(state.error.as_ref())
+            .cloned()
+            .unwrap_or(error)
+    }
+
     pub(crate) fn set_connecting(&self) -> Result<()> {
         self.write().set_connecting()
     }

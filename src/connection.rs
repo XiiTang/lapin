@@ -466,7 +466,8 @@ impl Connection {
     /// Start a caller-owned connector under declared retry and recovery policy.
     /// Every connection attempt invokes the supplied closure. No built-in DNS/TLS
     /// is used. An explicit provider is required and automatic token refresh is forbidden.
-    /// Admit a supplied handshake and expose its native completion receiver.
+    /// Once the I/O thread starts, even an immediate refusal is a handshake
+    /// result. The caller still owns the driver and must join it.
     pub fn from_connector_completion<
         RK: RuntimeKit + Clone + Send + 'static,
         S: futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + Send + 'static,
@@ -477,7 +478,16 @@ impl Connection {
         options: ConnectionProperties,
     ) -> Result<(ConnectionDriver, crate::Completion<Self>)> {
         let (owner, conn, channel0) = Self::from_connector_parts(uri, runtime, connect, options)?;
-        Ok((owner, conn.start_completion(channel0)?))
+        Ok((owner, conn.start_supplied(channel0)))
+    }
+
+    fn start_supplied(self, channel0: Channel) -> Promise<Self> {
+        // The I/O thread can finish before set_connecting. Returning Err
+        // here would drop the only handle that can join it.
+        let status = self.status.clone();
+        self.start_completion(channel0).unwrap_or_else(|error| {
+            Promise::new_with_data("ProtocolHeader", Err(status.handshake_failure(error)))
+        })
     }
 
     fn from_connector_parts<
@@ -656,6 +666,64 @@ mod tests {
         protocol::{AMQPClass, basic},
     };
     use std::task::Poll;
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn early_failure_keeps_the_driver_joinable() {
+        use std::{
+            io,
+            sync::{Mutex, mpsc},
+            time::Duration,
+        };
+        struct External;
+        impl crate::auth::AuthProvider for External {}
+
+        // Hold the I/O thread in the connector destructor after it records
+        // the failure. Only then attempt to enter Connecting.
+        struct Exit(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+        impl Drop for Exit {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            }
+        }
+        for expected in [
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::ConnectionRefused,
+        ] {
+            let (done, failed) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let exit = Exit(done, wait.into());
+            let (owner, conn, channel0) = Connection::from_connector_parts(
+                AMQPUri::default(),
+                Runtime::tokio_current(),
+                async move |_, _| {
+                    let _hold = &exit;
+                    if expected == io::ErrorKind::ConnectionRefused {
+                        return Err(io::Error::from(expected).into());
+                    }
+                    Ok(futures_lite::io::Cursor::new(Vec::<u8>::new()))
+                },
+                ConnectionProperties::default().with_auth_provider(External),
+            )
+            .unwrap();
+            failed.recv_timeout(Duration::from_secs(10)).unwrap();
+            let handshake = conn.start_supplied(channel0);
+            assert!(!owner.is_finished());
+            let error = handshake.try_wait().unwrap().unwrap_err();
+            release.send(()).unwrap();
+            let joined = tokio::task::spawn_blocking(move || owner.join())
+                .await
+                .unwrap()
+                .unwrap_err();
+            for failure in [error, joined] {
+                let ErrorKind::IOError(cause) = failure.kind() else {
+                    panic!("{failure:?}")
+                };
+                assert_eq!(cause.kind(), expected);
+            }
+        }
+    }
 
     fn create_connection() -> (Connection, Channels, InternalRPCHandle) {
         let (conn, channels, internal_rpc, _) = create_connection_with_frames();
