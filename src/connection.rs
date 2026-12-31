@@ -522,12 +522,20 @@ impl Connection {
     }
 
     pub(crate) fn start_completion(self, channel0: Channel) -> Result<Promise<Self>> {
+        let (promise, resolver) = self.begin_handshake()?;
+        self.send_protocol_header(channel0, resolver);
+        Ok(promise)
+    }
+
+    fn begin_handshake(&self) -> Result<(Promise<Self>, HandshakeResolver)> {
         let (promise, resolver) = HandshakeResolver::new();
         self.status.set_handshake(&resolver);
-
         trace!("Set connection as connecting");
-        self.status.clone().set_connecting()?;
+        self.status.set_connecting()?;
+        Ok((promise, resolver))
+    }
 
+    fn send_protocol_header(self, channel0: Channel, resolver: HandshakeResolver) {
         trace!("Sending protocol header to server");
         channel0.send_frame(
             AMQPFrame::ProtocolHeader(ProtocolVersion::amqp_0_9_1()),
@@ -540,7 +548,6 @@ impl Connection {
         );
 
         trace!("Sent protocol header to server, waiting for connection flow");
-        Ok(promise)
     }
 }
 
@@ -721,6 +728,71 @@ mod tests {
                     panic!("{failure:?}")
                 };
                 assert_eq!(cause.kind(), expected);
+            }
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn dial_failure_between_connecting_and_header_keeps_its_cause() {
+        use std::{
+            io,
+            sync::{Mutex, mpsc},
+            time::Duration,
+        };
+        struct External;
+        impl crate::auth::AuthProvider for External {}
+
+        for stop in [false, true] {
+            let (started, dialing) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            let wait = Mutex::new(wait);
+            let (owner, conn, channel0) = Connection::from_connector_parts(
+                AMQPUri::default(),
+                Runtime::tokio_current(),
+                async move |_, _| {
+                    started.send(()).unwrap();
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap();
+                    Err::<futures_lite::io::Cursor<Vec<u8>>, _>(
+                        io::Error::from(io::ErrorKind::ConnectionRefused).into(),
+                    )
+                },
+                ConnectionProperties::default().with_auth_provider(External),
+            )
+            .unwrap();
+            // The status knows the handshake, but the frame queue does not.
+            let (handshake, resolver) = conn.begin_handshake().unwrap();
+            dialing.recv_timeout(Duration::from_secs(10)).unwrap();
+            if stop {
+                owner.stop();
+            }
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !owner.0.thread.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            conn.send_protocol_header(channel0, resolver);
+            let error = handshake.try_wait().unwrap().unwrap_err();
+            let joined = tokio::task::spawn_blocking(move || owner.join())
+                .await
+                .unwrap();
+            if stop {
+                assert!(error.is_driver_stop(), "{error:?}");
+                joined.unwrap();
+            } else {
+                for failure in [error, joined.unwrap_err()] {
+                    assert!(!failure.is_driver_stop(), "{failure:?}");
+                    let ErrorKind::IOError(cause) = failure.kind() else {
+                        panic!("{failure:?}")
+                    };
+                    assert_eq!(cause.kind(), io::ErrorKind::ConnectionRefused);
+                }
             }
         }
     }

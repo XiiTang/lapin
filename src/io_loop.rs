@@ -376,6 +376,9 @@ impl<
                             trace!("Poison connection attempt");
                             let err = err.with_remote_close(self.connection_status.remote_close());
                             self.connection_status.poison(err.clone());
+                            // Connecting may already be visible while the protocol
+                            // header and its expected reply are not yet queued.
+                            self.connection_status.reject_handshake(err.clone());
                             self.frames.clear_connection_steps(&err);
                             // A dial canceled by a close ends like a close
                             // during the throttle.

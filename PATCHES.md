@@ -2526,8 +2526,16 @@ driver with a failed handshake even if admission fails synchronously.
 A failed dial leaves its cause in the connection before teardown can record
 a stop. A failed transport has its selected I/O error. Keep those causes
 when a state refusal would hide them. Authentication preflight and thread
-creation failures remain constructor errors. The ordinary connector,
-retry, cancellation, deadlines and close policy are unchanged.
+creation failures remain constructor errors.
+
+After Connecting but before ProtocolHeader is queued, the frame queue
+cannot find the handshake. Upstream v4.13.1 clears the queued steps on
+dial failure. In this fork the I/O loop's stop on exit could then replace
+the dial error with a synthetic abort. Both connector entry points now
+reject the registered handshake with the final dial error before clearing
+those steps. Both paths reach the same one-shot resolver. Earlier attempts
+still retry and an explicit driver stop still bypasses dial failure.
+Cancellation, deadlines and close policy are unchanged.
 
 Boundless amqp091::State::open installs State::cleanup with its reserved
 join permit before consuming the completion. The connection test
@@ -2535,3 +2543,8 @@ early_failure_keeps_the_driver_joinable holds thread exit before the state
 check for both EOF and connection refusal. The handshake and join must
 both report the original I/O failure. Boundless also exercises a peer
 closing after the header and joins an I/O panic with an outstanding child.
+
+The connection test dial_failure_between_connecting_and_header_keeps_its_cause
+lets the I/O thread exit in this gap before submitting the header.
+It checks the refusal on both the handshake and join, and checks that
+stopping during the same dial gives a driver stop and a successful join.
